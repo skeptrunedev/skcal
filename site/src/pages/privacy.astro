@@ -20,14 +20,14 @@ import Footer from "../components/Footer.astro";
     <h2>How we use it</h2>
     <ul>
       <li>To provide the tracking features and show your dashboard.</li>
-      <li>Meal photos/descriptions, voice notes, and agent messages are sent to <strong>Anthropic</strong> (Claude) to estimate macros and answer questions, and voice notes are transcribed by <strong>Cloudflare Workers AI</strong>. We do not use your data to train models.</li>
+      <li>Meal photos/descriptions, voice notes, and agent messages are sent to <strong>Morph</strong> (DeepSeek) to estimate macros and answer questions, and voice notes are transcribed by <strong>Cloudflare Workers AI</strong>. We do not use your data to train models.</li>
       <li>Access via the API/MCP server happens only with an OAuth token or API key you explicitly authorize; revoke it any time.</li>
     </ul>
 
     <h2>Storage &amp; processors</h2>
     <p>
       Your data is stored on <strong>Cloudflare</strong> (D1 and R2). We share data only with the processors needed to
-      run skcal: Cloudflare (hosting/storage/AI transcription), Anthropic (AI features), Twilio (sign-in codes),
+      run skcal: Cloudflare (hosting/storage/AI transcription), Morph (AI features), Twilio (sign-in codes),
       Photon (iMessage delivery), Stripe (billing), Google (optional sign-in), and Fastmail (email). We do not sell
       your data.
     </p>

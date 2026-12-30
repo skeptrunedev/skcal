@@ -16,7 +16,7 @@ import { join } from "node:path";
 // does not). Driving Miniflare ourselves disposes cleanly and keeps everything
 // in-process, fast, network-free, and secret-free.
 //
-// `ANTHROPIC_API_KEY` and `INGEST_TOKEN` are bound to empty strings so the AI
+// `MORPH_API_KEY` and `INGEST_TOKEN` are bound to empty strings so the AI
 // routes hit their guard-rail (503) paths and never call the model.
 
 let mf: Miniflare | undefined;
@@ -116,10 +116,10 @@ function bundleOnce() {
 // header, else dev@local); without it, the Worker mimics production and rejects
 // sessionless data requests with 401. BETTER_AUTH_SECRET keeps makeAuth()
 // constructible; the AI/ingest secrets are empty so those routes take their
-// guard-rail paths and never reach Anthropic.
+// guard-rail paths and never reach the model.
 function bindings(bypass: boolean, extra: Record<string, string> = {}) {
   return {
-    ANTHROPIC_API_KEY: "",
+    MORPH_API_KEY: "",
     INGEST_TOKEN: "",
     ...(bypass ? { AUTH_DEV_BYPASS: "1" } : {}),
     BETTER_AUTH_SECRET: "test-secret-test-secret-test-secret-32",

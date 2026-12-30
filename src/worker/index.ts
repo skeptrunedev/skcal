@@ -3,9 +3,8 @@ import type { Context } from "hono";
 import { drizzle } from "drizzle-orm/d1";
 import { summarizeWeightHistory } from "./weight-history";
 import { buildUserQuery, buildUserWrite, USER_SQL_MAX_ROWS, USER_SQL_SCHEMA, USER_SQL_WRITE_RULES } from "./user-sql";
-import { cachedTools, claudeCreate, claudeStream, isFastModeRateLimit, logClaudeUsage } from "./claude";
+import { aiCreate, aiStream, type AiContentPart, type AiImagePart, type AiMessage, type AiTool } from "./ai";
 import { and, asc, desc, eq, gte, inArray, like, lt } from "drizzle-orm";
-import Anthropic from "@anthropic-ai/sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPTransport } from "@hono/mcp";
 import { z } from "zod";
@@ -65,9 +64,7 @@ type Bindings = {
   PHOTOS: R2Bucket;
   INGEST_TOKEN?: string;
   INGEST_USER_EMAIL?: string;
-  ANTHROPIC_API_KEY?: string;
-  // "1" = Claude fast mode (see ./claude.ts); needs the Anthropic org enrolled.
-  CLAUDE_FAST_MODE?: string;
+  MORPH_API_KEY?: string;
   // ---- Better Auth (self-hosted auth, replacing Cloudflare Access) ----
   BETTER_AUTH_SECRET?: string;
   BETTER_AUTH_URL?: string;
@@ -387,8 +384,8 @@ async function userEmail(c: {
 
 const DAY_MS = 86_400_000;
 
-// Opus 5.5 always thinks and its thinking counts against max_tokens, so the
-// structured-output helpers get room to think before the JSON.
+// DeepSeek Fast reasons before answering and its reasoning counts against
+// max_tokens, so the structured-output helpers get room to think before the JSON.
 const EXTRACT_MAX_TOKENS = 4096;
 
 // ---- API keys --------------------------------------------------------------
@@ -731,25 +728,24 @@ function workoutOut(r: typeof schema.workouts.$inferSelect): WorkoutOut {
 }
 
 // Shared by the HTTP route, the coach tool, and the MCP tool: parse a freeform
-// workout description into a summary + normalized metrics via Claude and store
+// workout description into a summary + normalized metrics via DeepSeek and store
 // the row. Throws if the model call fails; callers map that to their error shape.
 async function logDescribedWorkout(
   c: Context<{ Bindings: Bindings; Variables: Variables }>,
   email: string,
   text: string,
   startedAt: Date,
-  images?: Anthropic.ImageBlockParam[],
+  images?: AiImagePart[],
 ): Promise<WorkoutOut> {
-  const content: Anthropic.MessageCreateParamsNonStreaming["messages"][number]["content"] = images?.length
+  const content: string | AiContentPart[] = images?.length
     ? [...images, { type: "text", text: `${WORKOUT_VISION_PROMPT}${text ? `\n\nUser's caption: ${text}` : ""}` }]
     : `${WORKOUT_PROMPT}\n\nWorkout: ${text}`;
-  const msg = await claudeCreate(c.env, {
+  const msg = await aiCreate(c.env, {
     max_tokens: EXTRACT_MAX_TOKENS,
-    output_config: { format: { type: "json_schema", schema: WORKOUT_SCHEMA } },
+    json_schema: { name: "workout", schema: WORKOUT_SCHEMA },
     messages: [{ role: "user", content }],
   });
-  const out = msg.content.filter((bk): bk is Anthropic.TextBlock => bk.type === "text").map((bk) => bk.text).join("");
-  const parsed = JSON.parse(out) as (WorkoutMetrics & { summary?: string; activity_type?: string; exercises?: WorkoutExercise[] });
+  const parsed = JSON.parse(msg.text) as (WorkoutMetrics & { summary?: string; activity_type?: string; exercises?: WorkoutExercise[] });
   const num = (v: number | null | undefined) => (typeof v === "number" && isFinite(v) && v >= 0 ? v : null);
   const int = (v: number | null | undefined) => {
     const n = num(v);
@@ -1585,14 +1581,14 @@ app.post("/api/ingest/weight", async (c) => {
   return c.json({ ok: true });
 });
 
-// ---- nutrition: photo -> Claude vision -> macros ---------------------------
+// ---- nutrition: photo -> DeepSeek vision -> macros -------------------------
 /**
  * @openapi
  * /api/nutrition/analyze:
  *   post:
  *     tags: [Nutrition]
  *     summary: Log a meal from photos
- *     description: Uploads 1–5 photos of a single meal, sends them to Claude vision for per-item calorie and protein estimates, stores the photos plus a meal, and returns the analysis.
+ *     description: Uploads 1–5 photos of a single meal, sends them to DeepSeek vision for per-item calorie and protein estimates, stores the photos plus a meal, and returns the analysis.
  *     operationId: analyzeMeal
  *     parameters:
  *       - name: date
@@ -1661,7 +1657,7 @@ app.post("/api/nutrition/analyze", async (c) => {
     if (buf.byteLength > 8_000_000) return c.json({ error: "image too large (max 8MB)" }, 400);
     bufs.push({ mt, buf });
   }
-  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "vision not configured" }, 503);
+  if (!c.env.MORPH_API_KEY) return c.json({ error: "vision not configured" }, 503);
 
   try {
     return c.json(await analyzeMealPhotos(c, email, bufs, note, today));
@@ -1679,22 +1675,19 @@ async function analyzeMealPhotos(
   note: string,
   today: string,
 ) {
-  const imageBlocks: Anthropic.ImageBlockParam[] = [];
+  const imageBlocks: AiImagePart[] = [];
   const photoKeys: string[] = [];
   for (const { mt, buf } of bufs) {
     const key = `${email}/${today}/${crypto.randomUUID()}`;
     await c.env.PHOTOS.put(key, buf, { httpMetadata: { contentType: mt } });
     photoKeys.push(key);
-    imageBlocks.push({
-      type: "image",
-      source: { type: "base64", media_type: mt as "image/jpeg", data: bufToBase64(buf) },
-    });
+    imageBlocks.push({ type: "image", mediaType: mt, data: bufToBase64(buf) });
   }
 
   type Macro = { items: { name: string; kcal: number; protein_g: number }[]; total_kcal: number; total_protein_g: number; note: string };
-  const msg = await claudeCreate(c.env, {
+  const msg = await aiCreate(c.env, {
     max_tokens: EXTRACT_MAX_TOKENS,
-    output_config: { format: { type: "json_schema", schema: MACRO_SCHEMA } },
+    json_schema: { name: "meal_macros", schema: MACRO_SCHEMA },
     messages: [
       {
         role: "user",
@@ -1710,8 +1703,7 @@ async function analyzeMealPhotos(
       },
     ],
   });
-  const out = msg.content.filter((bk) => bk.type === "text").map((bk) => (bk as Anthropic.TextBlock).text).join("");
-  const parsed: Macro = JSON.parse(out);
+  const parsed: Macro = JSON.parse(msg.text);
 
   const mealId = crypto.randomUUID();
   await db(c).insert(schema.meals).values({
@@ -1820,18 +1812,19 @@ app.post("/api/log/analyze", async (c) => {
     if (buf.byteLength > 8_000_000) return c.json({ error: "image too large (max 8MB)" }, 400);
     bufs.push({ mt, buf });
   }
-  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "vision not configured" }, 503);
+  if (!c.env.MORPH_API_KEY) return c.json({ error: "vision not configured" }, 503);
 
-  const imageBlocks: Anthropic.ImageBlockParam[] = bufs.map(({ mt, buf }) => ({
+  const imageBlocks: AiImagePart[] = bufs.map(({ mt, buf }) => ({
     type: "image",
-    source: { type: "base64", media_type: mt as "image/jpeg", data: bufToBase64(buf) },
+    mediaType: mt,
+    data: bufToBase64(buf),
   }));
 
   let kind: string;
   try {
-    const msg = await claudeCreate(c.env, {
+    const msg = await aiCreate(c.env, {
       max_tokens: EXTRACT_MAX_TOKENS,
-      output_config: { format: { type: "json_schema", schema: PHOTO_KIND_SCHEMA } },
+      json_schema: { name: "photo_kind", schema: PHOTO_KIND_SCHEMA },
       messages: [
         {
           role: "user",
@@ -1842,16 +1835,15 @@ app.post("/api/log/analyze", async (c) => {
         },
       ],
     });
-    const out = msg.content.filter((bk) => bk.type === "text").map((bk) => (bk as Anthropic.TextBlock).text).join("");
-    kind = String((JSON.parse(out) as { kind: string }).kind);
+    kind = String((JSON.parse(msg.text) as { kind: string }).kind);
   } catch (e) {
     return c.json({ error: "classification failed", detail: String(e) }, 502);
   }
 
   const extract = async (schemaDef: Record<string, unknown>, prompt: string) => {
-    const msg = await claudeCreate(c.env, {
+    const msg = await aiCreate(c.env, {
       max_tokens: EXTRACT_MAX_TOKENS,
-      output_config: { format: { type: "json_schema", schema: schemaDef } },
+      json_schema: { name: "photo_extract", schema: schemaDef },
       messages: [
         {
           role: "user",
@@ -1859,7 +1851,7 @@ app.post("/api/log/analyze", async (c) => {
         },
       ],
     });
-    return JSON.parse(msg.content.filter((bk) => bk.type === "text").map((bk) => (bk as Anthropic.TextBlock).text).join(""));
+    return JSON.parse(msg.text);
   };
 
   try {
@@ -1910,14 +1902,14 @@ app.post("/api/log/analyze", async (c) => {
   return c.json({ kind: "other", ok: false });
 });
 
-// ---- nutrition: text description -> Claude -> macros ------------------------
+// ---- nutrition: text description -> DeepSeek -> macros ----------------------
 /**
  * @openapi
  * /api/nutrition/describe:
  *   post:
  *     tags: [Nutrition]
  *     summary: Log a meal from a description
- *     description: Sends a freeform meal description to Claude for per-item calorie and protein estimates, respecting stated portions and excluding anything the user says they skipped, then stores it as a meal.
+ *     description: Sends a freeform meal description to DeepSeek for per-item calorie and protein estimates, respecting stated portions and excluding anything the user says they skipped, then stores it as a meal.
  *     operationId: describeMeal
  *     parameters:
  *       - name: date
@@ -1957,13 +1949,12 @@ async function logDescribedMeal(
   today: string,
 ) {
   type Macro = { items: { name: string; kcal: number; protein_g: number }[]; total_kcal: number; total_protein_g: number; note: string };
-  const msg = await claudeCreate(c.env, {
+  const msg = await aiCreate(c.env, {
     max_tokens: EXTRACT_MAX_TOKENS,
-    output_config: { format: { type: "json_schema", schema: MACRO_SCHEMA } },
+    json_schema: { name: "meal_macros", schema: MACRO_SCHEMA },
     messages: [{ role: "user", content: `${DESCRIBE_PROMPT}\n\nMeal: ${text}` }],
   });
-  const out = msg.content.filter((bk) => bk.type === "text").map((bk) => (bk as Anthropic.TextBlock).text).join("");
-  const parsed: Macro = JSON.parse(out);
+  const parsed: Macro = JSON.parse(msg.text);
   return saveMealItems(c, email, text, today, parsed.items ?? [], parsed.note);
 }
 
@@ -2019,7 +2010,7 @@ function parseMealItemEstimates(raw: unknown): MealItemEstimate[] | null {
 
 app.post("/api/nutrition/describe", async (c) => {
   const email = c.get("email");
-  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "ai not configured" }, 503);
+  if (!c.env.MORPH_API_KEY) return c.json({ error: "ai not configured" }, 503);
   const today = c.req.query("date") ?? new Date().toISOString().slice(0, 10);
   const b = await c.req.json<{ text?: string }>();
   const text = (b.text ?? "").trim().slice(0, 2000);
@@ -2251,7 +2242,7 @@ app.get("/api/nutrition/photo/*", async (c) => {
   });
 });
 
-// ---- workouts: text description -> Claude parse -> log ----------------------
+// ---- workouts: text description -> DeepSeek parse -> log --------------------
 /**
  * @openapi
  * /api/workouts/describe:
@@ -2283,7 +2274,7 @@ app.get("/api/nutrition/photo/*", async (c) => {
  */
 app.post("/api/workouts/describe", async (c) => {
   const email = c.get("email");
-  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "ai not configured" }, 503);
+  if (!c.env.MORPH_API_KEY) return c.json({ error: "ai not configured" }, 503);
   const b = await c.req.json<{ text?: string; date?: string; tz?: number }>();
   const text = (b.text ?? "").trim().slice(0, 2000);
   if (!text) return c.json({ error: "describe your workout" }, 400);
@@ -2667,8 +2658,8 @@ function parseCoachMessages(raw: unknown): { messages: CoachMsg[] } | { error: s
   let arr = Array.isArray(raw) ? (raw as { role?: string; content?: unknown }[]) : [];
   if (!arr.length) return { error: "messages required" };
   // Long conversations send their whole history; keep the newest window
-  // rather than rejecting the turn. Anthropic wants the window to open on a
-  // user message, so drop leading assistant messages after slicing.
+  // rather than rejecting the turn. The chat window should open on a user
+  // message, so drop leading assistant messages after slicing.
   if (arr.length > 20) {
     arr = arr.slice(-20);
     while (arr.length && arr[0]?.role !== "user") arr = arr.slice(1);
@@ -2799,16 +2790,16 @@ async function resolveCoachImageRefs(
   return out;
 }
 
-// A parsed coach message as Anthropic content.
-function coachContent(m: CoachMsg): Anthropic.MessageParam["content"] {
+// A parsed coach message as model content.
+function coachContent(m: CoachMsg): string | AiContentPart[] {
   if (typeof m.content === "string") return m.content;
   return m.content.map((b) =>
     b.type === "text"
-      ? ({ type: "text", text: b.text } satisfies Anthropic.TextBlockParam)
+      ? ({ type: "text", text: b.text } satisfies AiContentPart)
       : b.type === "image"
-        ? ({ type: "image", source: { type: "base64", media_type: b.mediaType as "image/jpeg", data: b.data } } satisfies Anthropic.ImageBlockParam)
+        ? ({ type: "image", mediaType: b.mediaType, data: b.data } satisfies AiImagePart)
         : // image_ref: resolved via resolveCoachImageRefs before reaching here
-          ({ type: "text", text: "[photo unavailable]" } satisfies Anthropic.TextBlockParam),
+          ({ type: "text", text: "[photo unavailable]" } satisfies AiContentPart),
   );
 }
 
@@ -2825,12 +2816,12 @@ function resolveToolDate(input: string, today: string): string | null {
   return dt.toISOString().slice(0, 10);
 }
 
-const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
+const COACH_TOOLS: AiTool[] = [
   {
     name: "list_food_log",
     description:
       "List the user's logged meals and food items for a given day. Call this first to find the meal/item to move.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { date: { type: "string", description: "Day to list: YYYY-MM-DD, or 'today'/'yesterday'." } },
       required: ["date"],
@@ -2839,7 +2830,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "move_meal",
     description: "Move an entire logged meal (and all its food items) to a different day.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         mealId: { type: "string", description: "Meal id from list_food_log." },
@@ -2852,7 +2843,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "move_food_item",
     description:
       "Move a single logged food item to a different day. If its meal has other items, the item is split into its own meal on the destination day.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         itemId: { type: "number", description: "Item id from list_food_log." },
@@ -2864,7 +2855,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "delete_meal",
     description: "Delete a logged meal and all its items. Get the id from list_food_log. For cleanup (duplicates, mistakes).",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { mealId: { type: "string", description: "Meal id from list_food_log." } },
       required: ["mealId"],
@@ -2873,7 +2864,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "delete_food_item",
     description: "Delete a single logged food item. Get the id from list_food_log.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { itemId: { type: "number", description: "Item id from list_food_log." } },
       required: ["itemId"],
@@ -2883,7 +2874,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "edit_food_item",
     description:
       "Edit a logged food item in place when the user corrects it ('that was actually 600 kcal', 'it was 2 scoops so double it', renames). Only pass the fields that change. Get the id from list_food_log.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         itemId: { type: "number", description: "Item id from list_food_log." },
@@ -2898,7 +2889,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "log_measurement",
     description:
       "Record a body-part circumference measurement in INCHES. Sites: shoulders, chest, arm_l, arm_r, waist, neck, thigh, glutes, forearm_l, forearm_r, calf_l, calf_r.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         site: { type: "string", enum: [...MEASUREMENT_SITES], description: "Body site." },
@@ -2911,7 +2902,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "log_meal",
     description:
       "Log food the user ate. YOU estimate each item: list each distinct food or drink they ACTUALLY ate with kcal and protein (grams) for the described portion, respecting stated quantities, sides and sauces, and EXCLUDING anything they say they skipped, ignored, or left over. Items are individual foods only, never a Total or summary row. For a PHOTO the user sent, estimate from what you see and put your description of the photo in text.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         text: { type: "string", description: "What they ate in plain words, e.g. 'chipotle double chicken bowl' or your description of their photo. Stored as the meal's note." },
@@ -2942,7 +2933,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "log_weight",
     description: "Record a body-weight reading in POUNDS (optionally with a short note).",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         pounds: { type: "number", description: "Body weight in pounds." },
@@ -2954,7 +2945,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "delete_weigh_in",
     description: "Delete a logged weigh-in. Get the id from get_weight_history. For cleanup (duplicates, mistakes).",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { weighInId: { type: "number", description: "Reading id from get_weight_history." } },
       required: ["weighInId"],
@@ -2967,7 +2958,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
       USER_SQL_MAX_ROWS +
       " rows; aggregate in SQL rather than pulling raw rows. Tables:\n" +
       USER_SQL_SCHEMA,
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { sql: { type: "string", description: "A single SELECT statement over the tables listed above." } },
       required: ["sql"],
@@ -2978,7 +2969,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     description:
       "Run one INSERT, UPDATE or DELETE (SQLite) on THIS user's own rows when no dedicated tool can make the change, e.g. fixing or backfilling many rows at once, or data no other tool edits. Use query_user_data first to look at the rows and check what you changed afterwards. Prefer a dedicated tool when one exists, and confirm with the user before a bulk or irreversible change such as deleting many rows. Returns rowsAffected (and the rows if you add RETURNING). Same tables and units as query_user_data.\n" +
       USER_SQL_WRITE_RULES,
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { sql: { type: "string", description: "A single INSERT, UPDATE or DELETE statement." } },
       required: ["sql"],
@@ -2988,7 +2979,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "get_weight_history",
     description:
       "Read the user's weigh-in history in POUNDS: first and latest weigh-in with dates, the trend in lb/week (least-squares fit over every reading in the range, so one noisy day doesn't skew it), total change, weekly averages, and the readings themselves. Use it for questions like 'how much am I losing per week', 'when was my first weigh-in', or 'what did I weigh in March'. Omit from/to for all history. Readings carry the id delete_weigh_in needs, unless readingsAreDailyAverages is true; then narrow from/to to get them.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         from: { type: "string", description: "First day to include: YYYY-MM-DD, or 'today'/'yesterday'. Default: the first weigh-in." },
@@ -3001,7 +2992,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "log_workout",
     description:
       "Log a workout from the user's plain-text description of what happened; skcal parses it into a summary + exercises.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         description: { type: "string", description: "The workout as the user described it, e.g. 'ran 5k easy, then 3x10 pullups'." },
@@ -3015,7 +3006,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "set_targets",
     description:
       "Update the user's daily calorie and protein targets, e.g. after recomputing them for a stated activity level. Pass activity, their day-to-day activity in a few words, whenever they described it so it's remembered.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         daily_kcal: { type: "number", description: "New daily calorie target." },
@@ -3029,7 +3020,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "set_profile",
     description: "Save the user's height, sex, and/or age (used for calorie math). Pass only what they told you.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         height_in: { type: "number", description: "Height in inches (5'3\" = 63)." },
@@ -3042,7 +3033,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "offer_choices",
     description:
       "Show 2 to 4 tap-to-send quick replies under your message, phrased as the user's answer (each under 30 characters). Call it last, after writing your question. Never for questions that need a number.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { options: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 4 } },
       required: ["options"],
@@ -3051,7 +3042,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "finish_onboarding",
     description: "Mark the new user's setup done. mode workout switches the app to workouts only (no calories or weigh-ins) for someone who only wants to track lifting.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { mode: { type: "string", enum: ["full", "workout"], description: "App mode to switch to (default stay full)." } },
     },
@@ -3061,7 +3052,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "remember",
     description:
       "Save a durable fact or preference the user just told you (dislikes, allergies, diet style, goals, schedule). One short sentence. Don't save transient info or duplicates of existing MEMORIES.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { content: { type: "string", description: "The fact, e.g. 'Dislikes yogurt.'" } },
       required: ["content"],
@@ -3070,7 +3061,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "forget_memory",
     description: "Delete a saved memory when the user corrects or retracts it. Use the [id] prefix shown in MEMORIES.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { idPrefix: { type: "string", description: "The 8-char id prefix from the MEMORIES list." } },
       required: ["idPrefix"],
@@ -3080,7 +3071,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "set_reminder",
     description:
       "Create a scheduled reminder the user asked for (e.g. 'remind me to log lunch at noon on weekdays'). Reminders are delivered as iMessage texts, an agent checks their day first and skips sends that no longer make sense. The result includes phoneLinked, false means they have no verified phone linked and won't receive anything until they link one.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         instruction: { type: "string", description: "The user's ask in their words, e.g. 'remind me to log lunch'." },
@@ -3096,7 +3087,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "update_reminder",
     description:
       "Edit an existing reminder in place, use this whenever the user corrects or adjusts one ('no, 9am', 'make it weekdays only', 'change it to lunch') instead of creating a second reminder. The id of a reminder you just created is in that tool result, otherwise get it from list_reminders. Only pass the fields that change.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Reminder id." },
@@ -3112,13 +3103,13 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "get_phases",
     description: "Read the user's goal phases (bulk, cut, maintain): the open one with planned vs actual weekly rate, past phases, and data-driven maintenance calories.",
-    input_schema: { type: "object", properties: {} },
+    parameters: { type: "object", properties: {} },
   },
   {
     name: "start_phase",
     description:
       "Start a bulk, cut, or maintenance phase; closes the open one and writes its calories, protein, and goal weight into the targets. Omitted fields default: start weight = latest weigh-in, rate = +0.25 (bulk) / -0.5 (cut) / 0 (maintain) % bodyweight per week, goal = start projected to the planned end, daily kcal = logged maintenance plus the rate's surplus/deficit when there's enough data (see kcalSource in the result).",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         kind: { type: "string", enum: ["bulk", "cut", "maintain"], description: "Phase type." },
@@ -3136,7 +3127,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "update_phase",
     description: "Edit a phase in place (dates, goal, rate, calories, protein, note). The id is in the GOAL PHASE line or get_phases. Only pass what changes.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Phase id." },
@@ -3154,7 +3145,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "end_phase",
     description: "End the open phase without starting another (e.g. 'stop the bulk').",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Phase id." },
@@ -3166,7 +3157,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "list_exercises",
     description: "List the exercise library (built-in plus the user's custom ones), optionally for one muscle, with ids for create_mesocycle and swap_exercise.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { muscle: { type: "string", enum: MUSCLES.map((m) => m.key), description: "Only this muscle." } },
     },
@@ -3179,7 +3170,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
       ". Muscles: " +
       MUSCLES.map((m) => m.key).join(", ") +
       ".",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         name: { type: "string", description: "Mesocycle name." },
@@ -3216,7 +3207,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "get_training_session",
     description:
       "Read a training session with every exercise's sets, targets (weight, reps, RIR), what was logged, last week's numbers, and feedback. Defaults to the active mesocycle's next session due. Pass mesocycle_id + week + day for another one, or overview true for the whole mesocycle (calendar, day plans, weekly sets per muscle vs MEV/MAV/MRV) and the list of all mesocycles.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         mesocycle_id: { type: "string", description: "Mesocycle id (default the active one)." },
@@ -3230,7 +3221,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "log_sets",
     description:
       "Log lifted sets for one exercise in the active mesocycle's session (default the next one due): matches the exercise by name or muscle, fills unlogged sets in order, adds sets past the plan. Call once per exercise.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         exercise: { type: "string", description: "Exercise as the user said it, e.g. 'bench' or 'lateral raises'." },
@@ -3262,7 +3253,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
       "Record RP feedback for one muscle in a session (default the next session due); it drives next week's set count. Scales (answer index): " +
       (Object.entries(FEEDBACK_SCALES) as [string, readonly string[]][]).map(([k, v]) => `${k}: ${v.map((a, i) => `${i} ${a}`).join(", ")}`).join("; ") +
       ".",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         muscle: { type: "string", enum: MUSCLES.map((m) => m.key) },
@@ -3279,7 +3270,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "complete_session",
     description: "Finish a training session (default the next one due): logs it as a strength workout and plans the same day next week from the results and feedback.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         week: { type: "integer", description: "Week (default the next session due)." },
@@ -3292,7 +3283,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "uncomplete_session",
     description:
       "Reopen a finished training session (finished by mistake, or the user wants to keep going): removes the workout it logged and marks the session not done. Logged sets and feedback are kept.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         week: { type: "integer", description: "Week of the finished session." },
@@ -3305,7 +3296,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "swap_exercise",
     description: "Replace a slot's exercise for the rest of the mesocycle (slot_id from get_training_session).",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         slot_id: { type: "string", description: "Slot id." },
@@ -3317,7 +3308,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "end_mesocycle",
     description: "End the active mesocycle early, as completed or abandoned.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Mesocycle id." },
@@ -3329,7 +3320,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "update_mesocycle",
     description: "Rename a mesocycle or change its notes; pass only what changes.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Mesocycle id." },
@@ -3342,7 +3333,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "delete_mesocycle",
     description: "Permanently delete a mesocycle and all its sets (workouts its finished sessions logged stay). Only when the user asks to delete it; end_mesocycle stops one.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { id: { type: "string", description: "Mesocycle id." } },
       required: ["id"],
@@ -3354,7 +3345,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
       "Add a training day (workout) to the active mesocycle's week. Mid-mesocycle it starts in the current week; its exercises start at MEV like a new mesocycle's. Muscles: " +
       MUSCLES.map((m) => m.key).join(", ") +
       ".",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         mesocycle_id: { type: "string", description: "Mesocycle id (default the active one)." },
@@ -3379,7 +3370,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "update_training_day",
     description: "Rename a training day or move it to another day number in the week.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         day_id: { type: "string", description: "Day id from get_training_session (overview days[].id, or a session's dayId)." },
@@ -3393,7 +3384,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
     name: "delete_training_day",
     description:
       "Delete a training day (workout) from the mesocycle: its exercises and every week's sets, feedback, and completions. Workouts its finished sessions logged stay. Later days renumber.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { day_id: { type: "string", description: "Day id from get_training_session." } },
       required: ["day_id"],
@@ -3402,7 +3393,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "add_day_exercise",
     description: "Add an exercise to a training day for the rest of the mesocycle; it gets starting sets in every planned, unfinished week of that day.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         day_id: { type: "string", description: "Day id from get_training_session." },
@@ -3416,7 +3407,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "remove_day_exercise",
     description: "Remove an exercise from its training day for the whole mesocycle, with all its sets.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { slot_id: { type: "string", description: "Slot id from get_training_session." } },
       required: ["slot_id"],
@@ -3425,7 +3416,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "add_set",
     description: "Add a planned set to an exercise in one week, copying the last set's targets.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         slot_id: { type: "string", description: "Slot id from get_training_session." },
@@ -3437,7 +3428,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "edit_set",
     description: "Edit one set (set id from get_training_session): fix logged weight or reps, change its targets, or un-log it with done false. Pass only what changes.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         set_id: { type: "string", description: "Set id." },
@@ -3453,7 +3444,7 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "delete_set",
     description: "Delete one set from a session.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { set_id: { type: "string", description: "Set id from get_training_session." } },
       required: ["set_id"],
@@ -3462,12 +3453,12 @@ const COACH_TOOLS: Anthropic.Beta.BetaTool[] = [
   {
     name: "list_reminders",
     description: "List the user's reminders (schedule, timezone, enabled state).",
-    input_schema: { type: "object", properties: {} },
+    parameters: { type: "object", properties: {} },
   },
   {
     name: "delete_reminder",
     description: "Delete a reminder. Get the id from list_reminders.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: { id: { type: "string", description: "Reminder id from list_reminders." } },
       required: ["id"],
@@ -3532,6 +3523,16 @@ async function executeUserSql(c: Context<{ Bindings: Bindings; Variables: Variab
     return { ok: true as const, rowsAffected: meta.changes, ...(rows.length ? { rows, truncated: results.length > rows.length } : {}) };
   } catch (e) {
     return { error: `statement failed (nothing was changed): ${String(e).replace(/^Error:\s*/, "").slice(0, 300)}` };
+  }
+}
+
+function parseToolInput(raw: string): Record<string, unknown> {
+  if (!raw.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
   }
 }
 
@@ -3982,7 +3983,7 @@ async function executeCoachTool(
  *     tags: [Coach]
  *     summary: Ask the AI coach
  *     description: >-
- *       Sends a short chat history to Claude with a system prompt grounded in the caller's own
+ *       Sends a short chat history to DeepSeek with a system prompt grounded in the caller's own
  *       targets, today's logged calories and protein, and their latest weight and weekly trend.
  *       Use it before eating to get a blunt verdict on a food and how it fits the remaining budget.
  *       The client holds the conversation history and posts the whole thing each turn.
@@ -4021,7 +4022,7 @@ app.post("/api/agent", async (c) => {
   const b = await c.req.json<{ messages?: unknown; date?: string; tz?: number }>();
   const parsed = parseCoachMessages(b.messages);
   if ("error" in parsed) return c.json({ error: parsed.error }, 400);
-  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "coach not configured" }, 503);
+  if (!c.env.MORPH_API_KEY) return c.json({ error: "coach not configured" }, 503);
   const messages = await resolveCoachImageRefs(c, email, parsed.messages);
 
   const tzMin = Number(b.tz ?? 0) || 0;
@@ -4030,16 +4031,12 @@ app.post("/api/agent", async (c) => {
 
   let reply: string;
   try {
-    const msg = await claudeCreate(c.env, {
+    const msg = await aiCreate(c.env, {
       max_tokens: 16000,
       system,
       messages: messages.map((m) => ({ role: m.role, content: coachContent(m) })),
     });
-    reply = msg.content
-      .filter((bk) => bk.type === "text")
-      .map((bk) => (bk as Anthropic.TextBlock).text)
-      .join("")
-      .trim();
+    reply = msg.text.trim();
   } catch (e) {
     return c.json({ error: "coach failed", detail: String(e) }, 502);
   }
@@ -4060,7 +4057,7 @@ app.post("/api/agent/stream", async (c) => {
   const persist = "conversationId" in b;
   const userMsg = parsed.messages[parsed.messages.length - 1];
   if (persist && userMsg?.role !== "user") return c.json({ error: "the last message must be the user's" }, 400);
-  if (!c.env.ANTHROPIC_API_KEY) return c.json({ error: "coach not configured" }, 503);
+  if (!c.env.MORPH_API_KEY) return c.json({ error: "coach not configured" }, 503);
   const messages = await resolveCoachImageRefs(c, email, parsed.messages);
   const conversationId =
     persist && userMsg
@@ -4084,7 +4081,7 @@ app.post("/api/agent/stream", async (c) => {
   // {t:"tool"} goes out when the model starts the call, not when its turn ends:
   // the coach writes no prose around tool calls, so otherwise the chat shows
   // nothing while the model streams the arguments (seconds for a big log_meal).
-  const convo: Anthropic.Beta.BetaMessageParam[] = messages.map((m) => ({ role: m.role, content: coachContent(m) }));
+  const convo: AiMessage[] = messages.map((m) => ({ role: m.role, content: coachContent(m) }));
   // Text of each model turn, saved as the reply when the stream ends.
   const replyTurns: string[] = [];
   // Quick replies the model offered (offer_choices): sent once the reply is
@@ -4093,7 +4090,7 @@ app.post("/api/agent/stream", async (c) => {
   // The client going away (tab closed, stop pressed) cancels the stream: stop
   // the model, but still save what was said so far.
   let cancelled = false;
-  let current: ReturnType<typeof claudeStream> | null = null;
+  let current: ReturnType<typeof aiStream> | null = null;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const send = (obj: unknown) => {
@@ -4105,23 +4102,18 @@ app.post("/api/agent/stream", async (c) => {
           if (conversationId) send({ t: "conversation", id: conversationId });
           // Agentic loop: stream each turn's text; if the model calls tools,
           // emit tool + result events, then continue until it stops.
-          let fast = true;
           for (let turn = 0; turn < 6 && !cancelled; turn++) {
-            const startedAt = Date.now();
-            const msgStream = claudeStream(c.env, { max_tokens: 16000, system, messages: convo, tools: cachedTools(coachToolsFor(mode)) }, fast);
+            const msgStream = aiStream(c.env, { max_tokens: 16000, system, messages: convo, tools: coachToolsFor(mode) }, "coach-stream");
             current = msgStream;
-            let sentAny = false;
             let text = "";
             try {
               for await (const event of msgStream) {
-                if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-                  sentAny = true;
-                  text += event.delta.text;
-                  send({ t: "text", v: event.delta.text });
-                } else if (event.type === "content_block_start" && event.content_block.type === "tool_use") {
-                  sentAny = true;
+                if (event.type === "text") {
+                  text += event.text;
+                  send({ t: "text", v: event.text });
+                } else {
                   // Quick replies render as chips under the reply, not as a tool call.
-                  if (event.content_block.name !== "offer_choices") send({ t: "tool", id: event.content_block.id, name: event.content_block.name });
+                  if (event.name !== "offer_choices") send({ t: "tool", id: event.id, name: event.name });
                 }
               }
             } catch (e) {
@@ -4129,25 +4121,18 @@ app.post("/api/agent/stream", async (c) => {
                 replyTurns.push(text);
                 break;
               }
-              // Fast mode has its own rate limit: redo this turn at standard speed.
-              if (fast && !sentAny && isFastModeRateLimit(e)) {
-                fast = false;
-                turn--;
-                continue;
-              }
               replyTurns.push(text);
               throw e;
             }
             replyTurns.push(text);
-            const final = await msgStream.finalMessage();
-            logClaudeUsage("coach-stream", final, startedAt);
-            const toolUses = final.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
-            if (toolUses.length === 0) break;
-            convo.push({ role: "assistant", content: final.content });
-            const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
+            const final = await msgStream.final();
+            const toolCalls = final.toolCalls;
+            if (toolCalls.length === 0) break;
+            convo.push({ role: "assistant", content: final.text, toolCalls });
             const wroteText = replyTurns.some((t) => t.trim());
-            for (const tu of toolUses) {
-              let out = await executeCoachTool(c, email, tu.name, tu.input as Record<string, unknown>, today, tzMin);
+            for (const tu of toolCalls) {
+              const input = parseToolInput(tu.arguments);
+              let out = await executeCoachTool(c, email, tu.name, input, today, tzMin);
               if (tu.name === "offer_choices") {
                 const shown = (out as { shown?: string[] }).shown;
                 if (shown) {
@@ -4158,11 +4143,10 @@ app.post("/api/agent/stream", async (c) => {
               } else {
                 send({ t: "result", id: tu.id, result: out });
               }
-              results.push({ type: "tool_result", tool_use_id: tu.id, content: JSON.stringify(out) });
+              convo.push({ role: "tool", toolCallId: tu.id, content: JSON.stringify(out) });
             }
             // Offering choices after writing ends the turn: the user answers by tapping one.
-            if (wroteText && toolUses.every((tu) => tu.name === "offer_choices")) break;
-            convo.push({ role: "user", content: results });
+            if (wroteText && toolCalls.every((tu) => tu.name === "offer_choices")) break;
           }
         } catch (e) {
           failure = e;
@@ -6703,16 +6687,15 @@ async function evaluateReminder(
   env: Bindings,
   contextBlock: string,
 ): Promise<{ send: boolean; message: string; why: string } | null> {
-  if (!env.ANTHROPIC_API_KEY) return null;
+  if (!env.MORPH_API_KEY) return null;
   try {
-    const msg = await claudeCreate(env, {
+    const msg = await aiCreate(env, {
       max_tokens: EXTRACT_MAX_TOKENS,
       system: REMINDER_EVAL_SYSTEM,
-      output_config: { format: { type: "json_schema", schema: REMINDER_EVAL_SCHEMA } },
+      json_schema: { name: "reminder_eval", schema: REMINDER_EVAL_SCHEMA },
       messages: [{ role: "user", content: contextBlock }],
     });
-    const out = msg.content.filter((bk): bk is Anthropic.TextBlock => bk.type === "text").map((bk) => bk.text).join("");
-    const parsed = JSON.parse(out) as { send?: unknown; message?: unknown; why?: unknown };
+    const parsed = JSON.parse(msg.text) as { send?: unknown; message?: unknown; why?: unknown };
     if (typeof parsed.send !== "boolean") return null;
     const message = typeof parsed.message === "string" ? parsed.message.trim().slice(0, 600) : "";
     if (parsed.send && !message) return null;

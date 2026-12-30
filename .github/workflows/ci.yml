@@ -47,7 +47,7 @@ jobs:
       # and run in-process inside Miniflare with real D1/R2 bindings (same
       # workerd runtime as @cloudflare/vitest-pool-workers; see vitest.config.ts
       # for why we drive Miniflare directly). No secrets, no network —
-      # ANTHROPIC_API_KEY is bound empty so AI routes hit their guard-rail
+      # MORPH_API_KEY is bound empty so AI routes hit their guard-rail
       # (503) paths instead of calling the model.
       - name: Run integration tests
         run: npm test

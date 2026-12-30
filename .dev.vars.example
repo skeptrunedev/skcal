@@ -4,8 +4,8 @@
 # Scale-ingest shared secret (Bearer token for /api/ingest/weight).
 INGEST_TOKEN=
 
-# Anthropic key for the vision / describe / coach routes.
-ANTHROPIC_API_KEY=
+# Morph key for the vision / describe / coach routes (DeepSeek Fast).
+MORPH_API_KEY=
 
 # ---- Better Auth (self-hosted auth, replaces Cloudflare Access) ----
 

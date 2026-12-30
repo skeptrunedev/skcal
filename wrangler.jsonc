@@ -36,9 +36,6 @@
   "vars": {
     "REVIEW_PHONE": "+15005550999",
     "TESTER_PHONE": "+15005550998",
-    // Claude fast mode (2.5x output speed, 2x price). Our Anthropic org is not
-    // enrolled yet (fast-mode limit 0 tokens/min), so it stays "0" until it is.
-    "CLAUDE_FAST_MODE": "0",
     // skcal is free. Billing is dormant: the Stripe secret key + webhook
     // signing secret stay in Worker secrets so subscriptions bought before
     // keep syncing and can still be managed or cancelled.

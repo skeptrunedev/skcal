@@ -4,7 +4,7 @@
     "title": "skcal API",
     "version": "1.0.0",
     "summary": "Typed HTTP API for skcal: nutrition, body-composition, and training tracking, built to wire into developer and AI tooling.",
-    "description": "HTTP API behind [skcal](https://skcal.fit), the AI-native way to manage your health. The iPhone, Android, and web apps, the CLI, and the MCP server are all clients of this typed API.\n\nEvery record is scoped to the signed-in account's email, so one account can never read another's data. The scale-ingest route is the one exception: it is authenticated with a bearer token and attributes readings to a configured owner.\n\nNutrition is logged from a freeform text description, which is sent to Claude, which returns per-item calories and protein.",
+    "description": "HTTP API behind [skcal](https://skcal.fit), the AI-native way to manage your health. The iPhone, Android, and web apps, the CLI, and the MCP server are all clients of this typed API.\n\nEvery record is scoped to the signed-in account's email, so one account can never read another's data. The scale-ingest route is the one exception: it is authenticated with a bearer token and attributes readings to a configured owner.\n\nNutrition is logged from a freeform text description, which is sent to DeepSeek, which returns per-item calories and protein.",
     "contact": {
       "name": "skcal support",
       "url": "https://skcal.fit",
@@ -552,7 +552,7 @@
           "Nutrition"
         ],
         "summary": "Log a meal from photos",
-        "description": "Uploads 1–5 photos of a single meal, sends them to Claude vision for per-item calorie and protein estimates, stores the photos plus a meal, and returns the analysis.",
+        "description": "Uploads 1–5 photos of a single meal, sends them to DeepSeek vision for per-item calorie and protein estimates, stores the photos plus a meal, and returns the analysis.",
         "operationId": "analyzeMeal",
         "parameters": [
           {
@@ -716,7 +716,7 @@
           "Nutrition"
         ],
         "summary": "Log a meal from a description",
-        "description": "Sends a freeform meal description to Claude for per-item calorie and protein estimates, respecting stated portions and excluding anything the user says they skipped, then stores it as a meal.",
+        "description": "Sends a freeform meal description to DeepSeek for per-item calorie and protein estimates, respecting stated portions and excluding anything the user says they skipped, then stores it as a meal.",
         "operationId": "describeMeal",
         "parameters": [
           {
@@ -1052,7 +1052,7 @@
           "Coach"
         ],
         "summary": "Ask the AI coach",
-        "description": "Sends a short chat history to Claude with a system prompt grounded in the caller's own targets, today's logged calories and protein, and their latest weight and weekly trend. Use it before eating to get a blunt verdict on a food and how it fits the remaining budget. The client holds the conversation history and posts the whole thing each turn.",
+        "description": "Sends a short chat history to DeepSeek with a system prompt grounded in the caller's own targets, today's logged calories and protein, and their latest weight and weekly trend. Use it before eating to get a blunt verdict on a food and how it fits the remaining budget. The client holds the conversation history and posts the whole thing each turn.",
         "operationId": "coach",
         "parameters": [
           {

@@ -30,7 +30,7 @@ const options = {
         "Every record is scoped to the signed-in account's email, so one account can never read another's " +
         "data. The scale-ingest route is the one exception: it is authenticated with a bearer token and " +
         "attributes readings to a configured owner.\n\n" +
-        "Nutrition is logged from a freeform text description, which is sent to Claude, " +
+        "Nutrition is logged from a freeform text description, which is sent to DeepSeek, " +
         "which returns per-item calories and protein.",
       contact: { name: "skcal support", url: "https://skcal.fit", email: "support@skcal.fit" },
       license: { name: "MIT", url: "https://opensource.org/license/mit" },

@@ -217,14 +217,14 @@ describe("AI guard rails (no model call)", () => {
   const user = "ai-user@example.com";
 
   it("POST /api/nutrition/describe with empty text → 400 or 503 (never calls the model)", async () => {
-    // With ANTHROPIC_API_KEY empty, the missing-key guard (503) runs before the
+    // With MORPH_API_KEY empty, the missing-key guard (503) runs before the
     // empty-text check (400). Either way, the model is never reached. We accept
     // both so the test holds whether or not a key is present in the env.
     const res = await jsonPost(user, "/api/nutrition/describe", { text: "" });
     expect([400, 503]).toContain(res.status);
   });
 
-  it("missing-key path → 503 when ANTHROPIC_API_KEY is empty", async () => {
+  it("missing-key path → 503 when MORPH_API_KEY is empty", async () => {
     const res = await jsonPost(user, "/api/nutrition/describe", { text: "two eggs" });
     // No key configured in the dev server → service unavailable, no model call.
     expect(res.status).toBe(503);
@@ -266,7 +266,7 @@ describe("AI guard rails (no model call)", () => {
     const res = await jsonPost(user, "/api/agent", {
       messages: [{ role: "user", content: "what do you think of a meat pie for breakfast?" }],
     });
-    // Valid body, but ANTHROPIC_API_KEY is empty → guard-rail, no model call.
+    // Valid body, but MORPH_API_KEY is empty → guard-rail, no model call.
     expect(res.status).toBe(503);
     expect(await res.text()).toContain("coach not configured");
   });
@@ -352,7 +352,7 @@ describe("AI guard rails (no model call)", () => {
       headers: { "content-type": contentType },
       body,
     });
-    // Valid photo, but ANTHROPIC_API_KEY is empty → guard-rail, no model call.
+    // Valid photo, but MORPH_API_KEY is empty → guard-rail, no model call.
     expect(res.status).toBe(503);
     expect(await res.text()).toContain("vision not configured");
   });

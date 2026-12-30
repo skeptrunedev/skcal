@@ -20,7 +20,6 @@
     "db:migrate:remote": "wrangler d1 migrations apply telemetry-db --remote"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.128.0",
     "@assistant-ui/react": "^0.14.24",
     "@assistant-ui/react-markdown": "^0.14.5",
     "@hono/mcp": "^0.3.0",
