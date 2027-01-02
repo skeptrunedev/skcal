@@ -18,8 +18,19 @@ export type PhaseKind = (typeof PHASE_KINDS)[number];
 export const DEFAULT_RATE_PCT: Record<PhaseKind, number> = { bulk: 0.25, cut: -0.5, maintain: 0 };
 
 type Env = { env: { DB: D1Database } };
-const db = (c: Env) => drizzle(c.env.DB, { schema });
+const createDb = (c: Env) => drizzle(c.env.DB, { schema });
+type Db = ReturnType<typeof createDb>;
+const dbCache = new WeakMap<D1Database, Db>();
+const db = (c: Env): Db => {
+  let d = dbCache.get(c.env.DB);
+  if (!d) {
+    d = createDb(c);
+    dbCache.set(c.env.DB, d);
+  }
+  return d;
+};
 type PhaseRow = typeof schema.phases.$inferSelect;
+export type WeightPoint = { t: number; kg: number };
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -118,7 +129,7 @@ function phaseOut(p: PhaseRow): Omit<Phase, "progress"> {
 }
 export type PhaseOut = Phase;
 
-async function weightPoints(c: Env, email: string, sinceMs = 0) {
+async function weightPoints(c: Env, email: string, sinceMs = 0): Promise<WeightPoint[]> {
   const rows = await db(c)
     .select({ ts: schema.weightReadings.ts, kg: schema.weightReadings.weightKg })
     .from(schema.weightReadings)
@@ -128,16 +139,20 @@ async function weightPoints(c: Env, email: string, sinceMs = 0) {
 }
 
 /** Maintenance estimate over the last 28 days of the user's own logs. */
-export async function tdeeForUser(c: Env, email: string, today: string) {
+export async function tdeeForUser(c: Env, email: string, today: string, prefetchedWeights?: WeightPoint[]) {
   const since = new Date(dayMs(today) - 28 * DAY_MS).toISOString().slice(0, 10);
-  const intake = await db(c)
-    .select({ date: schema.nutritionDays.date, kcal: schema.nutritionDays.kcal })
-    .from(schema.nutritionDays)
-    .where(and(eq(schema.nutritionDays.userEmail, email), gte(schema.nutritionDays.date, since)));
+  const sinceMs = dayMs(since);
+  const [intake, weights] = await Promise.all([
+    db(c)
+      .select({ date: schema.nutritionDays.date, kcal: schema.nutritionDays.kcal })
+      .from(schema.nutritionDays)
+      .where(and(eq(schema.nutritionDays.userEmail, email), gte(schema.nutritionDays.date, since))),
+    prefetchedWeights ? Promise.resolve(prefetchedWeights.filter((w) => w.t >= sinceMs)) : weightPoints(c, email, sinceMs),
+  ]);
   // Today is usually half-logged; leave it out.
   return estimateTdee(
     intake.filter((d) => d.date < today),
-    await weightPoints(c, email, dayMs(since)),
+    weights,
   );
 }
 
@@ -151,11 +166,35 @@ export async function activePhase(c: Env, email: string) {
   )[0];
 }
 
-export async function listPhasesForUser(c: Env, email: string, today: string) {
-  const rows = await db(c).select().from(schema.phases).where(eq(schema.phases.userEmail, email)).orderBy(desc(schema.phases.startDate));
-  const weights = await weightPoints(c, email);
+export async function listPhasesForUser(c: Env, email: string, today: string, prefetchedWeights?: WeightPoint[]) {
+  const since = new Date(dayMs(today) - 28 * DAY_MS).toISOString().slice(0, 10);
+  const sinceMs = dayMs(since);
+  const [rows, intake] = await Promise.all([
+    db(c).select().from(schema.phases).where(eq(schema.phases.userEmail, email)).orderBy(desc(schema.phases.startDate)),
+    db(c)
+      .select({ date: schema.nutritionDays.date, kcal: schema.nutritionDays.kcal })
+      .from(schema.nutritionDays)
+      .where(and(eq(schema.nutritionDays.userEmail, email), gte(schema.nutritionDays.date, since))),
+  ]);
+  // One weight scan covers both the earliest phase's progress and the 28-day
+  // maintenance window. Callers can hand over weights they already fetched.
+  let weights: WeightPoint[];
+  if (prefetchedWeights) {
+    weights = prefetchedWeights;
+  } else {
+    const earliestStartMs = rows.reduce<number | null>((min, p) => {
+      const ms = dayMs(p.startDate);
+      return min == null || ms < min ? ms : min;
+    }, null);
+    const scanSinceMs = earliestStartMs != null ? Math.min(sinceMs, earliestStartMs) : sinceMs;
+    weights = await weightPoints(c, email, scanSinceMs);
+  }
   const phases: PhaseOut[] = rows.map((p) => ({ ...phaseOut(p), progress: phaseProgress(p, weights, today) }));
-  return { active: phases.find((p) => p.active) ?? null, phases, maintenance: await tdeeForUser(c, email, today) };
+  const maintenance = estimateTdee(
+    intake.filter((d) => d.date < today),
+    weights.filter((w) => w.t >= sinceMs),
+  );
+  return { active: phases.find((p) => p.active) ?? null, phases, maintenance };
 }
 
 export type PhaseInput = {
@@ -239,15 +278,18 @@ export async function startPhaseForUser(c: Env, email: string, input: PhaseInput
   if ((kind === "bulk" && rate <= 0) || (kind === "cut" && rate >= 0))
     return { error: `a ${kind} needs a ${kind === "bulk" ? "positive" : "negative"} ratePctPerWeek` };
 
-  const latest = (
-    await db(c)
+  const d = db(c);
+  const [latest, maintenance, open] = await Promise.all([
+    d
       .select({ kg: schema.weightReadings.weightKg })
       .from(schema.weightReadings)
       .where(eq(schema.weightReadings.userEmail, email))
       .orderBy(desc(schema.weightReadings.ts))
-      .limit(1)
-  )[0];
-  const startKg = latest?.kg ?? null;
+      .limit(1),
+    tdeeForUser(c, email, today),
+    activePhase(c, email),
+  ]);
+  const startKg = latest[0]?.kg ?? null;
   let goalKg = f.goalWeightKg ?? null;
   if (goalKg == null && startKg != null && f.plannedEndDate) {
     const weeks = (dayMs(f.plannedEndDate) - dayMs(startDate)) / (7 * DAY_MS);
@@ -255,42 +297,44 @@ export async function startPhaseForUser(c: Env, email: string, input: PhaseInput
   }
   let kcal = f.dailyKcalTarget ?? null;
   let kcalSource: "given" | "estimated" | "unchanged" = kcal != null ? "given" : "unchanged";
-  const maintenance = await tdeeForUser(c, email, today);
   if (kcal == null && maintenance && startKg != null) {
     kcal = kcalForRate(maintenance.kcal, startKg, rate);
     kcalSource = "estimated";
   }
 
-  const open = await activePhase(c, email);
+  const insert = d
+    .insert(schema.phases)
+    .values({
+      id: crypto.randomUUID(),
+      userEmail: email,
+      kind,
+      startDate,
+      plannedEndDate: f.plannedEndDate ?? null,
+      startWeightKg: startKg,
+      goalWeightKg: goalKg,
+      ratePctPerWeek: rate,
+      dailyKcalTarget: kcal,
+      proteinTargetG: f.proteinTargetG ?? null,
+      note: f.note ?? null,
+    })
+    .returning();
+  let insertedRows: PhaseRow[];
   if (open) {
     const dayBefore = new Date(dayMs(startDate) - DAY_MS).toISOString().slice(0, 10);
-    await db(c)
+    const close = d
       .update(schema.phases)
       .set({ endedDate: dayBefore < open.startDate ? open.startDate : dayBefore })
       .where(eq(schema.phases.id, open.id));
+    const [, inserted] = await d.batch([close, insert]);
+    insertedRows = inserted as PhaseRow[];
+  } else {
+    insertedRows = (await d.batch([insert]))[0] as PhaseRow[];
   }
-  const row = (
-    await db(c)
-      .insert(schema.phases)
-      .values({
-        id: crypto.randomUUID(),
-        userEmail: email,
-        kind,
-        startDate,
-        plannedEndDate: f.plannedEndDate ?? null,
-        startWeightKg: startKg,
-        goalWeightKg: goalKg,
-        ratePctPerWeek: rate,
-        dailyKcalTarget: kcal,
-        proteinTargetG: f.proteinTargetG ?? null,
-        note: f.note ?? null,
-      })
-      .returning()
-  )[0];
-  await syncTargets(c, email, row);
+  const row = insertedRows[0];
+  const [, weights] = await Promise.all([syncTargets(c, email, row), weightPoints(c, email)]);
   return {
     ok: true as const,
-    phase: { ...phaseOut(row), progress: phaseProgress(row, await weightPoints(c, email), today) },
+    phase: { ...phaseOut(row), progress: phaseProgress(row, weights, today) },
     closedPhaseId: open?.id ?? null,
     kcalSource,
     maintenanceKcal: maintenance?.kcal ?? null,
@@ -298,7 +342,12 @@ export async function startPhaseForUser(c: Env, email: string, input: PhaseInput
 }
 
 export async function updatePhaseForUser(c: Env, email: string, id: string, input: PhaseInput, today: string) {
-  const row = (await db(c).select().from(schema.phases).where(and(eq(schema.phases.id, id), eq(schema.phases.userEmail, email))).limit(1))[0];
+  const d = db(c);
+  const [rows, weights] = await Promise.all([
+    d.select().from(schema.phases).where(and(eq(schema.phases.id, id), eq(schema.phases.userEmail, email))).limit(1),
+    weightPoints(c, email),
+  ]);
+  const row = rows[0];
   if (!row) return { error: "no phase with that id" };
   if (input.kind !== undefined) return { error: "kind can't change, start a new phase instead" };
   const f = parseFields(input);
@@ -306,9 +355,9 @@ export async function updatePhaseForUser(c: Env, email: string, id: string, inpu
   if (!Object.keys(f).length) return { error: "nothing to change" };
   const next = { ...row, ...f };
   if (next.plannedEndDate && next.plannedEndDate <= next.startDate) return { error: "plannedEndDate must be after startDate" };
-  const updated = (await db(c).update(schema.phases).set(f).where(eq(schema.phases.id, id)).returning())[0];
+  const updated = (await d.update(schema.phases).set(f).where(and(eq(schema.phases.id, id), eq(schema.phases.userEmail, email))).returning())[0];
   if (updated.endedDate == null) await syncTargets(c, email, updated);
-  return { ok: true as const, phase: { ...phaseOut(updated), progress: phaseProgress(updated, await weightPoints(c, email), today) } };
+  return { ok: true as const, phase: { ...phaseOut(updated), progress: phaseProgress(updated, weights, today) } };
 }
 
 export async function endPhaseForUser(c: Env, email: string, id: string, endDate: string) {
@@ -321,10 +370,11 @@ export async function endPhaseForUser(c: Env, email: string, id: string, endDate
 }
 
 export async function deletePhaseForUser(c: Env, email: string, id: string): Promise<boolean> {
-  const owned = await db(c).select({ id: schema.phases.id }).from(schema.phases).where(and(eq(schema.phases.id, id), eq(schema.phases.userEmail, email))).limit(1);
-  if (!owned.length) return false;
-  await db(c).delete(schema.phases).where(eq(schema.phases.id, id));
-  return true;
+  const deleted = await db(c)
+    .delete(schema.phases)
+    .where(and(eq(schema.phases.id, id), eq(schema.phases.userEmail, email)))
+    .returning({ id: schema.phases.id });
+  return deleted.length > 0;
 }
 
 /** One line for agent grounding prompts. */

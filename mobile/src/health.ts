@@ -108,6 +108,11 @@ async function readAnchor(key: string, fallbackMs: number): Promise<number> {
   return Number.isFinite(n) && n > 0 ? n : Date.now() - fallbackMs;
 }
 
+// Upload batch size: a handful of parallel posts cuts a backlog's wall time
+// without hammering the worker, and the anchor is written once per batch
+// instead of once per sample.
+const WEIGHT_BATCH = 5;
+
 async function syncWeights(m: HK): Promise<number> {
   const since = await readAnchor(WEIGHT_ANCHOR_KEY, WEIGHT_BACKFILL_MS);
   const samples = await m.queryQuantitySamples("HKQuantityTypeIdentifierBodyMass", {
@@ -116,17 +121,33 @@ async function syncWeights(m: HK): Promise<number> {
     ascending: true,
     limit: MAX_WEIGHTS_PER_SYNC,
   });
-  let posted = 0;
+  const work: { ts: number; kg: number | null }[] = [];
   for (const s of samples) {
     const ts = new Date(s.endDate).getTime();
     if (!(ts > since)) continue; // already synced on a previous run
     // Mirrors the worker's validation range so we never burn a request on a 400.
-    if (s.quantity >= 9 && s.quantity <= 320) {
-      await logWeight(round1(s.quantity), "from Apple Health");
-      posted++;
+    work.push({ ts, kg: s.quantity >= 9 && s.quantity <= 320 ? round1(s.quantity) : null });
+  }
+  if (!work.length) return 0;
+  let posted = 0;
+  let anchor = since;
+  const writeAnchor = async () => {
+    if (anchor > since) await SecureStore.setItemAsync(WEIGHT_ANCHOR_KEY, String(anchor));
+  };
+  try {
+    for (let i = 0; i < work.length; i += WEIGHT_BATCH) {
+      const chunk = work.slice(i, i + WEIGHT_BATCH);
+      const toPost = chunk.filter((w): w is { ts: number; kg: number } => w.kg != null);
+      await Promise.all(toPost.map((w) => logWeight(w.kg, "from Apple Health")));
+      posted += toPost.length;
+      // Ascending order: only advance once this whole batch succeeded.
+      anchor = chunk[chunk.length - 1].ts;
+      await writeAnchor();
     }
-    // ascending order ⇒ the anchor advances monotonically, after the post
-    await SecureStore.setItemAsync(WEIGHT_ANCHOR_KEY, String(ts));
+  } catch (e) {
+    // Keep the prefix that fully committed so the rest retries next sync.
+    await writeAnchor().catch(() => {});
+    throw e;
   }
   return posted;
 }

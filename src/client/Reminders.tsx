@@ -1,18 +1,28 @@
-import { useCallback, useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { api } from "./api";
 import type { Reminder } from "./api";
+import { CACHE_KEYS, getCached, mutateCache, restoreCache, useResource } from "./cache";
+
+type RemindersData = { reminders: Reminder[]; phoneLinked: boolean };
+
+// Hoisted formatters: building an Intl.DateTimeFormat is expensive and this
+// card formats one timestamp per reminder on every render.
+const zoneFormatters = new Map<string, Intl.DateTimeFormat>();
+function zoneOf(tz: string): string {
+  let f = zoneFormatters.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat(undefined, { timeZone: tz, timeZoneName: "short" });
+    zoneFormatters.set(tz, f);
+  }
+  return f.formatToParts(new Date()).find((p) => p.type === "timeZoneName")?.value ?? tz;
+}
 
 // "08:00" in the reminder's tz → "8:00 AM PT" style display for the viewer.
 function fmtTime(r: Reminder): string {
   const [h, m] = r.time.split(":").map(Number);
   const ampm = h! >= 12 ? "PM" : "AM";
   const h12 = h! % 12 || 12;
-  const zone =
-    new Intl.DateTimeFormat(undefined, { timeZone: r.tz, timeZoneName: "short" })
-      .formatToParts(new Date())
-      .find((p) => p.type === "timeZoneName")?.value ?? r.tz;
-  return `${h12}:${String(m).padStart(2, "0")} ${ampm} ${zone}`;
+  return `${h12}:${String(m).padStart(2, "0")} ${ampm} ${zoneOf(r.tz)}`;
 }
 
 function fmtDays(r: Reminder): string {
@@ -23,33 +33,33 @@ function fmtDays(r: Reminder): string {
 // Reminders the agents set up (or will nudge about) — visible and manageable
 // from the dashboard. Creation stays conversational: ask the agent.
 export function Reminders() {
-  const [data, setData] = useState<{ reminders: Reminder[]; phoneLinked: boolean } | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-
-  const load = useCallback(() => {
-    api.listReminders().then(setData).catch(() => setData({ reminders: [], phoneLinked: false }));
-  }, []);
-  useEffect(load, [load]);
+  const key = CACHE_KEYS.reminders;
+  const { data } = useResource<RemindersData>(key, (signal) => api.listReminders(signal), { staleTime: 30_000 });
 
   if (!data) return null;
 
   const toggle = async (r: Reminder) => {
-    setBusy(r.id);
+    const prev = getCached<RemindersData>(key);
+    const nextEnabled = !r.enabled;
+    mutateCache<RemindersData>(key, (d) =>
+      d ? { ...d, reminders: d.reminders.map((x) => (x.id === r.id ? { ...x, enabled: nextEnabled } : x)) } : d,
+    );
     try {
-      await api.setReminderEnabled(r.id, !r.enabled);
-      load();
-    } finally {
-      setBusy(null);
+      await api.setReminderEnabled(r.id, nextEnabled);
+    } catch {
+      restoreCache(key, prev);
     }
   };
   const remove = async (r: Reminder) => {
     if (!confirm(`Delete this reminder?\n\n“${r.instruction}”`)) return;
-    setBusy(r.id);
+    const prev = getCached<RemindersData>(key);
+    mutateCache<RemindersData>(key, (d) =>
+      d ? { ...d, reminders: d.reminders.filter((x) => x.id !== r.id) } : d,
+    );
     try {
       await api.deleteReminder(r.id);
-      load();
-    } finally {
-      setBusy(null);
+    } catch {
+      restoreCache(key, prev);
     }
   };
 
@@ -69,7 +79,6 @@ export function Reminders() {
                 <span className="reminder-actions">
                   <button
                     className="reminder-toggle"
-                    disabled={busy === r.id}
                     onClick={() => toggle(r)}
                     aria-label={r.enabled ? "Pause reminder" : "Resume reminder"}
                   >
@@ -77,7 +86,6 @@ export function Reminders() {
                   </button>
                   <button
                     className="reminder-delete"
-                    disabled={busy === r.id}
                     onClick={() => remove(r)}
                     aria-label="Delete reminder"
                   >

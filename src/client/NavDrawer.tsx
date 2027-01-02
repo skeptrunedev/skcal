@@ -1,10 +1,20 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Sun, Dumbbell, MessageSquare, Plus, SquarePen, Search, PanelLeft, PanelLeftOpen, Trash2, ChevronDown, Plug } from "lucide-react";
 import type { View } from "./BottomNav";
-import type { CoachHistory } from "./Coach";
+import type { CoachHistory } from "./coach-history";
 import type { AppMode } from "../shared/types";
 import { api } from "./api";
 import { compressImage } from "./image";
+
+// Warm the lazy chunks for a view/modal on hover or touch so opening it feels
+// instant without adding any of them to the initial bundle.
+const prefetchView = (v: View) => {
+  if (v === "train") void import("./Train");
+  else if (v === "coach") void import("./Coach");
+};
+const prefetchMcp = () => void import("./McpInstall");
+const prefetchKeys = () => void import("./ApiKeys");
+const prefetchNumbers = () => void import("./LinkedNumbers");
 
 const MODE_OPTIONS: { mode: AppMode; label: string }[] = [
   { mode: "full", label: "Full app" },
@@ -23,16 +33,21 @@ function NavItem({
   label,
   active,
   onClick,
+  onPrefetch,
 }: {
   icon: React.ReactNode;
   label: string;
   active?: boolean;
   onClick: () => void;
+  onPrefetch?: () => void;
 }) {
   return (
     <button
       className={`nav-item ${active ? "active" : ""}`}
       onClick={onClick}
+      onMouseEnter={onPrefetch}
+      onTouchStart={onPrefetch}
+      onFocus={onPrefetch}
       aria-current={active ? "page" : undefined}
       title={label}
     >
@@ -59,6 +74,7 @@ export function NavDrawer({
   onApiKeys,
   onLinkedNumbers,
   onBilling,
+  onProfileOpen,
   coach,
 }: {
   view: View;
@@ -80,12 +96,24 @@ export function NavDrawer({
   // null hides the item: only accounts still paying from before skcal went
   // free have a subscription to manage.
   onBilling: (() => void) | null;
+  // Fired the first time the profile menu opens (loads billing lazily).
+  onProfileOpen?: () => void;
   coach: CoachHistory;
 }) {
   const [profileMenu, setProfileMenu] = useState(false);
+  const [search, setSearch] = useState("");
   const [uploading, setUploading] = useState(false);
   const footRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  const q = search.trim().toLowerCase();
+  const filteredConversations = useMemo(
+    () =>
+      q
+        ? coach.conversations.filter((c) => c.title.toLowerCase().includes(q))
+        : coach.conversations,
+    [coach.conversations, q],
+  );
 
   async function onPickAvatar(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -144,15 +172,33 @@ export function NavDrawer({
 
         <nav className="nav-items">
           <NavItem icon={NAV_ICONS.today} label="Today" active={view === "today"} onClick={() => onNavigate("today")} />
-          <NavItem icon={NAV_ICONS.train} label="Train" active={view === "train"} onClick={() => onNavigate("train")} />
-          <NavItem icon={NAV_ICONS.coach} label="Agent" active={view === "coach"} onClick={() => onNavigate("coach")} />
+          <NavItem
+            icon={NAV_ICONS.train}
+            label="Train"
+            active={view === "train"}
+            onClick={() => onNavigate("train")}
+            onPrefetch={() => prefetchView("train")}
+          />
+          <NavItem
+            icon={NAV_ICONS.coach}
+            label="Agent"
+            active={view === "coach"}
+            onClick={() => onNavigate("coach")}
+            onPrefetch={() => prefetchView("coach")}
+          />
           {onAdd && <NavItem icon={NAV_ICONS.add} label="Log entry" onClick={onAdd} />}
-          <NavItem icon={<Plug />} label="Install MCP" onClick={onInstallMcp} />
+          <NavItem icon={<Plug />} label="Install MCP" onClick={onInstallMcp} onPrefetch={prefetchMcp} />
         </nav>
 
         <div className="sidebar-divider" />
 
-        <button className="nav-item" onClick={goCoachNew} title="New chat">
+        <button
+          className="nav-item"
+          onClick={goCoachNew}
+          onMouseEnter={() => prefetchView("coach")}
+          onTouchStart={() => prefetchView("coach")}
+          title="New chat"
+        >
           <span className="nav-item-icon">
             <SquarePen />
           </span>
@@ -163,16 +209,16 @@ export function NavDrawer({
           <input
             className="coach-search"
             placeholder="Search chats"
-            value={coach.search}
-            onChange={(e) => coach.setSearch(e.target.value)}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
           />
         </div>
         <div className="coach-recents-label">Recents</div>
         <nav className="coach-recents">
-          {coach.conversations.length === 0 && (
-            <p className="meta coach-empty-list">{coach.hasQuery ? "No matches" : "No conversations yet"}</p>
+          {filteredConversations.length === 0 && (
+            <p className="meta coach-empty-list">{q ? "No matches" : "No conversations yet"}</p>
           )}
-          {coach.conversations.map((c) => (
+          {filteredConversations.map((c) => (
             <div key={c.id} className={`coach-recent ${coach.activeId === c.id ? "active" : ""}`}>
               <button className="coach-recent-title" onClick={() => openConv(c)} title={c.title}>
                 {c.title}
@@ -203,6 +249,8 @@ export function NavDrawer({
               <button
                 className="profile-menu-item"
                 role="menuitem"
+                onMouseEnter={prefetchKeys}
+                onTouchStart={prefetchKeys}
                 onClick={() => {
                   setProfileMenu(false);
                   onApiKeys();
@@ -213,6 +261,8 @@ export function NavDrawer({
               <button
                 className="profile-menu-item"
                 role="menuitem"
+                onMouseEnter={prefetchNumbers}
+                onTouchStart={prefetchNumbers}
                 onClick={() => {
                   setProfileMenu(false);
                   onLinkedNumbers();
@@ -264,7 +314,10 @@ export function NavDrawer({
           )}
           <button
             className="profile-row"
-            onClick={() => setProfileMenu((v) => !v)}
+            onClick={() => {
+              if (!profileMenu) onProfileOpen?.();
+              setProfileMenu((v) => !v);
+            }}
             aria-haspopup="menu"
             aria-expanded={profileMenu}
           >

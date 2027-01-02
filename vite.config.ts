@@ -37,4 +37,15 @@ export default defineConfig({
       },
     }),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          // Keep the chat runtime out of the shell chunk so Today/SignIn never
+          // download @assistant-ui on first paint; it loads with Coach.
+          if (id.includes("node_modules/@assistant-ui/")) return "assistant-ui";
+        },
+      },
+    },
+  },
 });

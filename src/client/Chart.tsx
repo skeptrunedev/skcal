@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 // Dependency-free area chart. pathLength={1} lets CSS animate the
 // reveal with a normalized stroke-dashoffset (no runtime measurement).
@@ -23,7 +23,7 @@ function emaSeries(values: number[]): number[] {
   return out;
 }
 
-export function AreaChart({
+export const AreaChart = memo(function AreaChart({
   points,
   timestamps,
   unit = "lb",
@@ -41,22 +41,28 @@ export function AreaChart({
 
   useEffect(() => () => window.clearTimeout(hideTimer.current), []);
 
-  if (points.length < 2) {
+  const width = 320;
+  const pad = 5;
+  const chart = useMemo(() => {
+    if (points.length < 2) return null;
+    const trend = emaSeries(points);
+    const min = Math.min(...points, ...trend);
+    const max = Math.max(...points, ...trend);
+    const span = max - min || 1;
+    const n = points.length;
+    const x = (i: number) => pad + (i * (width - pad * 2)) / (n - 1);
+    const y = (v: number) => pad + (height - pad * 2) * (1 - (v - min) / span);
+    const toPath = (vals: number[]) => vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(" ");
+    const scaleLine = toPath(points);
+    const trendLine = toPath(trend);
+    const area = `${trendLine} L${x(n - 1).toFixed(1)} ${height} L${x(0).toFixed(1)} ${height} Z`;
+    return { trend, n, x, y, scaleLine, trendLine, area };
+  }, [points, height]);
+
+  if (!chart) {
     return <div className="chart-empty">— not enough data yet —</div>;
   }
-  const width = 320;
-  const trend = emaSeries(points);
-  const min = Math.min(...points, ...trend);
-  const max = Math.max(...points, ...trend);
-  const span = max - min || 1;
-  const pad = 5;
-  const n = points.length;
-  const x = (i: number) => pad + (i * (width - pad * 2)) / (n - 1);
-  const y = (v: number) => pad + (height - pad * 2) * (1 - (v - min) / span);
-  const toPath = (vals: number[]) => vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(" ");
-  const scaleLine = toPath(points);
-  const trendLine = toPath(trend);
-  const area = `${trendLine} L${x(n - 1).toFixed(1)} ${height} L${x(0).toFixed(1)} ${height} Z`;
+  const { trend, n, x, y, scaleLine, trendLine, area } = chart;
 
   const scrub = (clientX: number) => {
     const el = wrapRef.current;
@@ -159,4 +165,4 @@ export function AreaChart({
       </div>
     </div>
   );
-}
+});

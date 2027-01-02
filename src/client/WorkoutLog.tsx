@@ -1,21 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
-import { dayLabel } from "./dates";
 import type { Workout } from "./api";
+import { CACHE_KEYS, getCached, mutateCache, restoreCache, useResource } from "./cache";
+import { dayLabel } from "./dates";
 
 // The day shown is owned by the Today view's day-strip; this card just renders
 // the workouts for whatever day it's given (logged via the coach/agents).
-export function WorkoutLog({ date, refreshKey }: { date: string; refreshKey: number }) {
-  const [workouts, setWorkouts] = useState<Workout[] | null>(null);
-
-  const load = useCallback(() => {
-    api.workouts(date).then(setWorkouts).catch(() => setWorkouts([]));
-  }, [date]);
-  useEffect(load, [load, refreshKey]);
+export function WorkoutLog({ date }: { date: string }) {
+  const key = CACHE_KEYS.workouts(date);
+  const { data: workouts } = useResource<Workout[]>(key, (signal) => api.workouts(date, signal), { staleTime: 30_000 });
 
   async function remove(id: string) {
-    await api.deleteWorkout(id);
-    load();
+    const prev = getCached<Workout[]>(key);
+    mutateCache<Workout[]>(key, (list = []) => list.filter((w) => w.id !== id));
+    try {
+      await api.deleteWorkout(id);
+    } catch {
+      restoreCache(key, prev);
+    }
   }
 
   const label = dayLabel(date);

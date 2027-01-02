@@ -26,7 +26,17 @@ import {
 } from "./training";
 
 type Env = { env: { DB: D1Database } };
-const db = (c: Env) => drizzle(c.env.DB, { schema });
+const createDb = (c: Env) => drizzle(c.env.DB, { schema });
+type Db = ReturnType<typeof createDb>;
+const dbCache = new WeakMap<D1Database, Db>();
+const db = (c: Env): Db => {
+  let d = dbCache.get(c.env.DB);
+  if (!d) {
+    d = createDb(c);
+    dbCache.set(c.env.DB, d);
+  }
+  return d;
+};
 const MAX_ACTIVE = 1;
 
 type Meso = typeof schema.mesocycles.$inferSelect;
@@ -61,13 +71,17 @@ const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
  * Resolve an exercise by id, else by name: exact (case/punctuation-blind),
  * then the best word-overlap match within the muscle when one is given.
  */
-export async function resolveExercise(c: Env, email: string, ref: { id?: unknown; name?: unknown; muscle?: unknown }) {
+export async function resolveExercise(c: Env, email: string, ref: { id?: unknown; name?: unknown; muscle?: unknown }, prefetchedPool?: ExerciseOut[]) {
   if (typeof ref.id === "string" && ref.id) {
-    const byId = await findExercise(c, email, ref.id);
+    const byId = prefetchedPool ? (prefetchedPool.find((e) => e.id === ref.id) ?? null) : await findExercise(c, email, ref.id);
     if (byId || ref.name == null) return byId;
   }
   if (typeof ref.name !== "string" || !ref.name.trim()) return null;
-  const pool = await listExercisesForUser(c, email, isMuscle(ref.muscle) ? ref.muscle : undefined);
+  const pool = prefetchedPool
+    ? isMuscle(ref.muscle)
+      ? prefetchedPool.filter((e) => e.muscle === ref.muscle)
+      : prefetchedPool
+    : await listExercisesForUser(c, email, isMuscle(ref.muscle) ? ref.muscle : undefined);
   const want = norm(ref.name);
   const exact = pool.find((e) => norm(e.name) === want);
   if (exact) return exact;
@@ -100,10 +114,11 @@ export async function createExerciseForUser(c: Env, email: string, input: { name
 }
 
 export async function deleteExerciseForUser(c: Env, email: string, id: string): Promise<boolean> {
-  const owned = await db(c).select({ id: schema.exercises.id }).from(schema.exercises).where(and(eq(schema.exercises.id, id), eq(schema.exercises.userEmail, email))).limit(1);
-  if (!owned.length) return false;
-  await db(c).delete(schema.exercises).where(eq(schema.exercises.id, id));
-  return true;
+  const deleted = await db(c)
+    .delete(schema.exercises)
+    .where(and(eq(schema.exercises.id, id), eq(schema.exercises.userEmail, email)))
+    .returning({ id: schema.exercises.id });
+  return deleted.length > 0;
 }
 
 // ---- creating a mesocycle --------------------------------------------------
@@ -152,7 +167,7 @@ async function resolveDays(c: Env, email: string, input: MesoCreateInput): Promi
       if (!isMuscle(muscle)) return { error: `day ${i + 1}: unknown muscle '${String(muscle)}'` };
       let ex: ExerciseOut | null = null;
       if (s.exerciseId || s.exerciseName) {
-        ex = await resolveExercise(c, email, { id: s.exerciseId, name: s.exerciseName, muscle });
+        ex = await resolveExercise(c, email, { id: s.exerciseId, name: s.exerciseName, muscle }, pool);
         if (!ex) return { error: `day ${i + 1}: no exercise matching '${String(s.exerciseId ?? s.exerciseName)}' for ${muscle}` };
       } else {
         ex = defaultExercise(pool, muscle, used);
@@ -251,15 +266,29 @@ function newSet(s: Slot, week: number, position: number, t: { targetReps: number
 // ---- reading ---------------------------------------------------------------
 
 async function loadMeso(c: Env, email: string, id: string) {
-  const meso = (await db(c).select().from(schema.mesocycles).where(and(eq(schema.mesocycles.id, id), eq(schema.mesocycles.userEmail, email))).limit(1))[0];
-  if (!meso) return null;
-  const [days, slots, sets, feedback, sessions] = await Promise.all([
-    db(c).select().from(schema.mesoDays).where(eq(schema.mesoDays.mesoId, id)).orderBy(asc(schema.mesoDays.position)),
-    db(c).select().from(schema.mesoSlots).where(eq(schema.mesoSlots.mesoId, id)).orderBy(asc(schema.mesoSlots.position)),
-    db(c).select().from(schema.mesoSets).where(eq(schema.mesoSets.mesoId, id)).orderBy(asc(schema.mesoSets.week), asc(schema.mesoSets.position)),
-    db(c).select().from(schema.mesoFeedback).where(eq(schema.mesoFeedback.mesoId, id)),
-    db(c).select().from(schema.mesoSessions).where(eq(schema.mesoSessions.mesoId, id)),
+  const d = db(c);
+  const [mesoRows, days, slots, sets, feedback, sessions] = await Promise.all([
+    d.select().from(schema.mesocycles).where(and(eq(schema.mesocycles.id, id), eq(schema.mesocycles.userEmail, email))).limit(1),
+    d
+      .select()
+      .from(schema.mesoDays)
+      .where(and(eq(schema.mesoDays.mesoId, id), eq(schema.mesoDays.userEmail, email)))
+      .orderBy(asc(schema.mesoDays.position)),
+    d
+      .select()
+      .from(schema.mesoSlots)
+      .where(and(eq(schema.mesoSlots.mesoId, id), eq(schema.mesoSlots.userEmail, email)))
+      .orderBy(asc(schema.mesoSlots.position)),
+    d
+      .select()
+      .from(schema.mesoSets)
+      .where(and(eq(schema.mesoSets.mesoId, id), eq(schema.mesoSets.userEmail, email)))
+      .orderBy(asc(schema.mesoSets.week), asc(schema.mesoSets.position)),
+    d.select().from(schema.mesoFeedback).where(and(eq(schema.mesoFeedback.mesoId, id), eq(schema.mesoFeedback.userEmail, email))),
+    d.select().from(schema.mesoSessions).where(and(eq(schema.mesoSessions.mesoId, id), eq(schema.mesoSessions.userEmail, email))),
   ]);
+  const meso = mesoRows[0];
+  if (!meso) return null;
   return { meso, days, slots, sets, feedback, sessions };
 }
 type Loaded = NonNullable<Awaited<ReturnType<typeof loadMeso>>>;
@@ -315,12 +344,53 @@ function mesoSummary(L: Loaded) {
 }
 
 export async function listMesocyclesForUser(c: Env, email: string) {
-  const rows = await db(c).select().from(schema.mesocycles).where(eq(schema.mesocycles.userEmail, email)).orderBy(desc(schema.mesocycles.createdAt));
-  const out = [];
-  for (const m of rows) {
-    const L = await loadMeso(c, email, m.id);
-    if (L) out.push(mesoSummary(L));
-  }
+  const d = db(c);
+  // Load every mesocycle and all five child tables in one indexed round trip
+  // instead of 1 + 6N sequential queries, then group the children in memory.
+  const [rows, allDays, allSlots, allSets, allFeedback, allSessions] = await Promise.all([
+    d.select().from(schema.mesocycles).where(eq(schema.mesocycles.userEmail, email)).orderBy(desc(schema.mesocycles.createdAt)),
+    d
+      .select()
+      .from(schema.mesoDays)
+      .where(eq(schema.mesoDays.userEmail, email))
+      .orderBy(asc(schema.mesoDays.mesoId), asc(schema.mesoDays.position)),
+    d
+      .select()
+      .from(schema.mesoSlots)
+      .where(eq(schema.mesoSlots.userEmail, email))
+      .orderBy(asc(schema.mesoSlots.mesoId), asc(schema.mesoSlots.position)),
+    d
+      .select()
+      .from(schema.mesoSets)
+      .where(eq(schema.mesoSets.userEmail, email))
+      .orderBy(asc(schema.mesoSets.mesoId), asc(schema.mesoSets.week), asc(schema.mesoSets.position)),
+    d.select().from(schema.mesoFeedback).where(eq(schema.mesoFeedback.userEmail, email)),
+    d.select().from(schema.mesoSessions).where(eq(schema.mesoSessions.userEmail, email)),
+  ]);
+  const group = <T extends { mesoId: string }>(items: T[]) => {
+    const map = new Map<string, T[]>();
+    for (const item of items) {
+      const bucket = map.get(item.mesoId);
+      if (bucket) bucket.push(item);
+      else map.set(item.mesoId, [item]);
+    }
+    return map;
+  };
+  const daysByMeso = group(allDays);
+  const slotsByMeso = group(allSlots);
+  const setsByMeso = group(allSets);
+  const feedbackByMeso = group(allFeedback);
+  const sessionsByMeso = group(allSessions);
+  const out = rows.map((meso) =>
+    mesoSummary({
+      meso,
+      days: daysByMeso.get(meso.id) ?? [],
+      slots: slotsByMeso.get(meso.id) ?? [],
+      sets: setsByMeso.get(meso.id) ?? [],
+      feedback: feedbackByMeso.get(meso.id) ?? [],
+      sessions: sessionsByMeso.get(meso.id) ?? [],
+    }),
+  );
   return { mesocycles: out, active: out.find((m) => m.status === "active") ?? null };
 }
 
@@ -358,11 +428,11 @@ export async function getMesocycleForUser(c: Env, email: string, id: string) {
  * later week is planned from the previous week's same day (whether or not that
  * session was formally completed), so jumping ahead never shows an empty day.
  */
-async function ensureWeek(c: Env, L: Loaded, week: number, day: Day): Promise<boolean> {
+async function ensureWeek(c: Env, L: Loaded, week: number, day: Day, persist = true): Promise<boolean> {
   if (L.sets.some((s) => s.week === week && s.dayId === day.id)) return false;
   if (week <= day.firstWeek) return false;
   const prevWeek = week - 1;
-  if (!L.sets.some((s) => s.week === prevWeek && s.dayId === day.id)) await ensureWeek(c, L, prevWeek, day);
+  if (!L.sets.some((s) => s.week === prevWeek && s.dayId === day.id)) await ensureWeek(c, L, prevWeek, day, persist);
   const daySlots = L.slots.filter((s) => s.dayId === day.id);
   const plan = planNextWeek(
     daySlots.map((s) => ({
@@ -379,9 +449,35 @@ async function ensureWeek(c: Env, L: Loaded, week: number, day: Day): Promise<bo
   const rir = rirForWeek(week, L.meso.weeks);
   const rows = daySlots.flatMap((s) => (plan.get(s.id) ?? []).map((t, i) => newSet(s, week, i + 1, t, rir)));
   if (!rows.length) return false;
-  const inserted: SetRow[] = [];
-  for (const part of chunk(rows)) inserted.push(...(await db(c).insert(schema.mesoSets).values(part).returning()));
-  L.sets.push(...inserted);
+  if (!persist) {
+    // Read-only callers still see the planned week in memory, with no writes.
+    L.sets.push(
+      ...rows.map(
+        (r): SetRow => ({
+          id: r.id!,
+          mesoId: r.mesoId,
+          dayId: r.dayId,
+          slotId: r.slotId,
+          userEmail: r.userEmail,
+          week: r.week,
+          position: r.position,
+          muscle: r.muscle,
+          exerciseName: r.exerciseName,
+          targetReps: r.targetReps ?? null,
+          targetWeightLb: r.targetWeightLb ?? null,
+          targetRir: r.targetRir ?? null,
+          weightLb: null,
+          reps: null,
+          loggedAt: null,
+        }),
+      ),
+    );
+    return true;
+  }
+  const d = db(c);
+  const stmts: BatchItem<"sqlite">[] = chunk(rows).map((part) => d.insert(schema.mesoSets).values(part).returning());
+  const results = (await d.batch(stmts as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]])) as unknown as SetRow[][];
+  L.sets.push(...results.flat());
   return true;
 }
 
@@ -544,40 +640,75 @@ function parseSetPatch(p: SetPatch): Partial<typeof schema.mesoSets.$inferInsert
  * done: false clears it but keeps the numbers.
  */
 export async function updateSetForUser(c: Env, email: string, id: string, patch: SetPatch) {
+  const f = parseSetPatch(patch);
+  if ("error" in f) {
+    const row = await ownedSet(c, email, id);
+    return row ? f : { error: "no set with that id" };
+  }
+  const d = db(c);
+  const where = and(eq(schema.mesoSets.id, id), eq(schema.mesoSets.userEmail, email));
+
+  // done: false never depends on the stored row, so it is one UPDATE.
+  if (patch.done === false) {
+    if (f.loggedAt) {
+      const row = await ownedSet(c, email, id);
+      return row ? { error: "loggedAt and done: false conflict" } : { error: "no set with that id" };
+    }
+    f.loggedAt = null;
+    const updated = (await d.update(schema.mesoSets).set(f).where(where).returning())[0];
+    return updated ? { ok: true as const, set: setOut(updated) } : { error: "no set with that id" };
+  }
+
+  // Logging with explicit reps, weight and loggedAt is self-contained: one UPDATE.
+  if ((patch.done === true || f.loggedAt) && f.reps != null && f.loggedAt && f.weightLb !== undefined) {
+    f.weightLb = f.weightLb ?? 0;
+    const updated = (await d.update(schema.mesoSets).set(f).where(where).returning())[0];
+    return updated ? { ok: true as const, set: setOut(updated) } : { error: "no set with that id" };
+  }
+
+  // Plain edits that cannot trigger the logging branch are also one UPDATE.
+  if (patch.done === undefined && !f.loggedAt && (f.reps == null || (f.weightLb !== undefined && f.weightLb == null))) {
+    if (!Object.keys(f).length) {
+      const row = await ownedSet(c, email, id);
+      return row ? { error: "nothing to change" } : { error: "no set with that id" };
+    }
+    const updated = (await d.update(schema.mesoSets).set(f).where(where).returning())[0];
+    return updated ? { ok: true as const, set: setOut(updated) } : { error: "no set with that id" };
+  }
+
   const row = await ownedSet(c, email, id);
   if (!row) return { error: "no set with that id" };
-  const f = parseSetPatch(patch);
-  if ("error" in f) return f;
   const next = { ...row, ...f };
-  if (patch.done === false) {
-    if (f.loggedAt) return { error: "loggedAt and done: false conflict" };
-    f.loggedAt = null;
-  } else if (patch.done === true || f.loggedAt || (patch.done === undefined && f.reps != null && next.weightLb != null)) {
+  if (patch.done === true || f.loggedAt || (patch.done === undefined && f.reps != null && next.weightLb != null)) {
     if (next.reps == null) return { error: "reps required to log a set" };
     if (next.weightLb == null) next.weightLb = 0;
     f.weightLb = next.weightLb;
     f.loggedAt ??= row.loggedAt ?? new Date();
   }
   if (!Object.keys(f).length) return { error: "nothing to change" };
-  const updated = (await db(c).update(schema.mesoSets).set(f).where(eq(schema.mesoSets.id, id)).returning())[0];
+  const updated = (await d.update(schema.mesoSets).set(f).where(where).returning())[0];
   return { ok: true as const, set: setOut(updated) };
 }
 
 /** Add a set to a slot for a week, copying the last set's targets. */
 export async function addSetForUser(c: Env, email: string, slotId: string, week: number) {
-  const slot = (await db(c).select().from(schema.mesoSlots).where(and(eq(schema.mesoSlots.id, slotId), eq(schema.mesoSlots.userEmail, email))).limit(1))[0];
+  const d = db(c);
+  const slot = (await d.select().from(schema.mesoSlots).where(and(eq(schema.mesoSlots.id, slotId), eq(schema.mesoSlots.userEmail, email))).limit(1))[0];
   if (!slot) return { error: "no slot with that id" };
-  const meso = (await db(c).select().from(schema.mesocycles).where(eq(schema.mesocycles.id, slot.mesoId)).limit(1))[0];
-  if (!(week >= 1 && week <= meso.weeks)) return { error: "week out of range" };
-  const sets = await db(c)
-    .select()
-    .from(schema.mesoSets)
-    .where(and(eq(schema.mesoSets.slotId, slotId), eq(schema.mesoSets.week, week)))
-    .orderBy(asc(schema.mesoSets.position));
+  const [mesoRows, sets] = await Promise.all([
+    d.select().from(schema.mesocycles).where(eq(schema.mesocycles.id, slot.mesoId)).limit(1),
+    d
+      .select()
+      .from(schema.mesoSets)
+      .where(and(eq(schema.mesoSets.slotId, slotId), eq(schema.mesoSets.week, week)))
+      .orderBy(asc(schema.mesoSets.position)),
+  ]);
+  const meso = mesoRows[0];
+  if (!meso || !(week >= 1 && week <= meso.weeks)) return { error: "week out of range" };
   if (sets.length >= 12) return { error: "12 sets per exercise is the max" };
   const last = sets.at(-1);
   const row = (
-    await db(c)
+    await d
       .insert(schema.mesoSets)
       .values(newSet(slot, week, (last?.position ?? 0) + 1, { targetReps: last?.targetReps ?? muscleInfo(slot.muscle)?.defaultReps ?? 10, targetWeightLb: last?.targetWeightLb ?? null }, rirForWeek(week, meso.weeks)))
       .returning()
@@ -586,10 +717,11 @@ export async function addSetForUser(c: Env, email: string, slotId: string, week:
 }
 
 export async function deleteSetForUser(c: Env, email: string, id: string): Promise<boolean> {
-  const row = await ownedSet(c, email, id);
-  if (!row) return false;
-  await db(c).delete(schema.mesoSets).where(eq(schema.mesoSets.id, id));
-  return true;
+  const deleted = await db(c)
+    .delete(schema.mesoSets)
+    .where(and(eq(schema.mesoSets.id, id), eq(schema.mesoSets.userEmail, email)))
+    .returning({ id: schema.mesoSets.id });
+  return deleted.length > 0;
 }
 
 /**
@@ -632,23 +764,77 @@ export async function logSetsForUser(
     };
   }
   const open = ex.sets.filter((s) => !s.done);
-  const logged = [];
   // Sets reported together without times share one timestamp, so the rest
   // between them reads as unknown instead of a few milliseconds.
   const now = Date.now();
+  const d = db(c);
+  const stmts: BatchItem<"sqlite">[] = [];
+  const existing = [...ex.sets].sort((a, b) => a.position - b.position);
+  const lastExisting = existing.at(-1);
+  let lastPosition = lastExisting?.position ?? 0;
+  let lastTargetReps = lastExisting?.targetReps ?? null;
+  let lastTargetWeightLb = lastExisting?.targetWeightLb ?? null;
+  let totalSets = ex.sets.length;
+  const slot = {
+    id: ex.slotId,
+    mesoId: session.meso.id,
+    dayId: session.dayId,
+    userEmail: email,
+    position: 0,
+    muscle: ex.muscle,
+    exerciseId: ex.exerciseId,
+    exerciseName: ex.exerciseName,
+    equipment: ex.equipment,
+  };
   for (const [i, r] of raw.entries()) {
+    const target = open[i];
+    if (!target && totalSets >= 12) return { error: "12 sets per exercise is the max" };
     const patch = { weightLb: r.weight_lb ?? r.weightLb ?? 0, reps: r.reps, done: true, loggedAt: r.at ?? now };
-    let res;
-    if (open[i]) res = await updateSetForUser(c, email, open[i].id, patch);
-    else {
-      const added = await addSetForUser(c, email, ex.slotId, session.week);
-      if ("error" in added) return added;
-      res = await updateSetForUser(c, email, added.set.id, patch);
+    const f = parseSetPatch(patch);
+    if ("error" in f) return f;
+    const base = target
+      ? { reps: target.reps, weightLb: target.weightLb, loggedAt: target.loggedAt != null ? new Date(target.loggedAt) : null }
+      : { reps: null as number | null, weightLb: null as number | null, loggedAt: null as Date | null };
+    const nextReps = f.reps !== undefined ? f.reps : base.reps;
+    if (nextReps == null) return { error: "reps required to log a set" };
+    const nextWeight = f.weightLb !== undefined ? f.weightLb : base.weightLb;
+    f.weightLb = nextWeight == null ? 0 : nextWeight;
+    f.loggedAt ??= base.loggedAt ?? new Date(now);
+    if (target) {
+      stmts.push(
+        d
+          .update(schema.mesoSets)
+          .set(f)
+          .where(and(eq(schema.mesoSets.id, target.id), eq(schema.mesoSets.userEmail, email)))
+          .returning(),
+      );
+    } else {
+      const created = newSet(
+        slot,
+        session.week,
+        lastPosition + 1,
+        { targetReps: lastTargetReps ?? muscleInfo(ex.muscle)?.defaultReps ?? 10, targetWeightLb: lastTargetWeightLb ?? null },
+        rirForWeek(session.week, session.meso.weeks),
+      );
+      lastPosition += 1;
+      lastTargetReps = created.targetReps ?? null;
+      lastTargetWeightLb = created.targetWeightLb ?? null;
+      totalSets += 1;
+      stmts.push(
+        d
+          .insert(schema.mesoSets)
+          .values({ ...created, ...f })
+          .returning(),
+      );
     }
-    if ("error" in res) return res;
-    logged.push(res.set);
   }
-  return { ok: true as const, week: session.week, day: session.day, exerciseName: ex.exerciseName, muscle: ex.muscle, logged };
+  const results = (await d.batch(stmts as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]])) as unknown as SetRow[][];
+  const logged = results.map((rows) => {
+    const row = rows[0];
+    return row ? setOut(row) : null;
+  });
+  if (logged.some((x) => x == null)) return { error: "no set with that id" };
+  return { ok: true as const, week: session.week, day: session.day, exerciseName: ex.exerciseName, muscle: ex.muscle, logged: logged.filter((x): x is NonNullable<typeof x> => x != null) };
 }
 
 export async function setFeedbackForUser(
@@ -720,31 +906,34 @@ export async function completeSessionForUser(c: Env, email: string, mesoId: stri
     .filter((d) => d != null);
   const title = `${L.meso.name} · week ${week} day ${dayPos}${day.label ? ` (${day.label})` : ""}`;
   const workoutId = crypto.randomUUID();
-  await db(c)
-    .insert(schema.workouts)
-    .values({
-      id: workoutId,
-      userEmail: email,
-      source: "manual",
-      externalId: `meso:${mesoId}:${week}:${day.id}`,
-      activityType: "strength_training",
-      summary: title.slice(0, 120),
-      description: details.length ? details.map((d) => `${d.exercise} ${d.notes}`).join("; ") : `${title}, no sets logged`,
-      startedAt: timing.startedAt != null ? new Date(timing.startedAt) : completedAt,
-      durationS: timing.elapsedS,
-      details: details.length ? JSON.stringify(details) : null,
-    })
-    .onConflictDoNothing();
-  await db(c).insert(schema.mesoSessions).values({ mesoId, dayId: day.id, week, userEmail: email, completedAt, workoutId });
-  L.sessions.push({ mesoId, dayId: day.id, week, userEmail: email, completedAt, workoutId });
+  const sessionRow = { mesoId, dayId: day.id, week, userEmail: email, completedAt, workoutId };
+  L.sessions.push(sessionRow);
+  const next = nextSession(L);
+  const mesoCompleted = !next;
+  const d = db(c);
+  await writeAll(c, [
+    d
+      .insert(schema.workouts)
+      .values({
+        id: workoutId,
+        userEmail: email,
+        source: "manual",
+        externalId: `meso:${mesoId}:${week}:${day.id}`,
+        activityType: "strength_training",
+        summary: title.slice(0, 120),
+        description: details.length ? details.map((x) => `${x.exercise} ${x.notes}`).join("; ") : `${title}, no sets logged`,
+        startedAt: timing.startedAt != null ? new Date(timing.startedAt) : completedAt,
+        durationS: timing.elapsedS,
+        details: details.length ? JSON.stringify(details) : null,
+      })
+      .onConflictDoNothing(),
+    d.insert(schema.mesoSessions).values(sessionRow),
+    ...(mesoCompleted
+      ? [d.update(schema.mesocycles).set({ status: "completed", endedDate: new Date().toISOString().slice(0, 10) }).where(eq(schema.mesocycles.id, mesoId))]
+      : []),
+  ]);
 
   if (week < L.meso.weeks) await ensureWeek(c, L, week + 1, day);
-  let mesoCompleted = false;
-  if (!nextSession(L)) {
-    await db(c).update(schema.mesocycles).set({ status: "completed", endedDate: new Date().toISOString().slice(0, 10) }).where(eq(schema.mesocycles.id, mesoId));
-    mesoCompleted = true;
-  }
-  const next = nextSession(L);
   return {
     ok: true as const,
     completed: { week, day: dayPos, setsLogged: doneSets.length, workoutId, startedAt: timing.startedAt, completedAt: completedAt.getTime(), elapsedS: timing.elapsedS, avgRestS: timing.avgRestS },
@@ -769,22 +958,20 @@ export async function uncompleteSessionForUser(c: Env, email: string, mesoId: st
   if (!session) return { error: "that session isn't complete" };
 
   const d = db(c);
+  const otherActive =
+    L.meso.status === "completed"
+      ? (await d.select({ id: schema.mesocycles.id }).from(schema.mesocycles).where(and(eq(schema.mesocycles.userEmail, email), eq(schema.mesocycles.status, "active"))).limit(1))[0]
+      : undefined;
+  const mesoReopened = L.meso.status === "completed" && !otherActive;
   await d.batch([
     d.delete(schema.mesoSessions).where(and(eq(schema.mesoSessions.mesoId, mesoId), eq(schema.mesoSessions.dayId, day.id), eq(schema.mesoSessions.week, week))),
     ...(session.workoutId
       ? [d.delete(schema.workouts).where(and(eq(schema.workouts.id, session.workoutId), eq(schema.workouts.userEmail, email)))]
       : []),
+    ...(mesoReopened ? [d.update(schema.mesocycles).set({ status: "active", endedDate: null }).where(eq(schema.mesocycles.id, mesoId))] : []),
   ]);
   L.sessions = L.sessions.filter((s) => s !== session);
 
-  let mesoReopened = false;
-  if (L.meso.status === "completed") {
-    const otherActive = (await d.select({ id: schema.mesocycles.id }).from(schema.mesocycles).where(and(eq(schema.mesocycles.userEmail, email), eq(schema.mesocycles.status, "active"))).limit(1))[0];
-    if (!otherActive) {
-      await d.update(schema.mesocycles).set({ status: "active", endedDate: null }).where(eq(schema.mesocycles.id, mesoId));
-      mesoReopened = true;
-    }
-  }
   const next = nextSession(L);
   return {
     ok: true as const,
@@ -1035,7 +1222,7 @@ export async function deleteSlotForUser(c: Env, email: string, slotId: string) {
 }
 
 /** Grounding lines for the agent prompts. */
-export async function trainingLines(c: Env, email: string): Promise<string[]> {
+export async function trainingLines(c: Env, email: string, opts: { readOnly?: boolean } = {}): Promise<string[]> {
   const id = await activeMesoId(c, email);
   if (!id) return ["- no active mesocycle"];
   const L = await loadMeso(c, email, id);
@@ -1044,7 +1231,9 @@ export async function trainingLines(c: Env, email: string): Promise<string[]> {
   const lines = [`- Active mesocycle "${s.name}" [id ${s.id}], ${s.weeks} weeks (last is deload) x ${s.daysPerWeek} days, ${s.sessionsDone}/${s.sessionsTotal} sessions done, started ${s.startDate}`];
   const next = nextSession(L);
   if (next) {
-    await ensureWeek(c, L, next.week, next.day);
+    // Grounding prompts are a read: plan the next week in memory only unless
+    // the caller explicitly allows writes.
+    await ensureWeek(c, L, next.week, next.day, opts.readOnly === false);
     const sess = sessionOut(L, next.week, next.day);
     lines.push(
       `- Next session: week ${sess.week} day ${sess.day}${sess.label ? ` (${sess.label})` : ""}, ${sess.deload ? "DELOAD week" : `target ${sess.targetRir} RIR`}: ` +

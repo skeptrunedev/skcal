@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
   View, Text, TextInput, Pressable, ScrollView, RefreshControl, StyleSheet, Alert, Platform, ActivityIndicator,
   type DimensionValue,
@@ -6,12 +6,13 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { makeStyles, useTheme } from "./theme";
 import {
-  trainingLibrary, mesocycles, mesocycle, createMesocycle, updateMesocycle, deleteMesocycle,
-  currentSession, session as getSession, completeSession, uncompleteSession, setFeedback, updateSet, deleteSet, addSet, swapExercise,
+  trainingBootstrap, mesocycle, createMesocycle, updateMesocycle, deleteMesocycle,
+  session as getSession, completeSession, uncompleteSession, setFeedback, updateSet, deleteSet, addSet, swapExercise,
   todayLocal,
   type TrainingLibrary, type MesoSummary, type MesoDetail, type TrainingSession, type TrainingSet,
   type FeedbackScales, type SessionFeedback, type MesoPlanDay,
 } from "./api";
+import { getCached, setCached, mutateCached, swr, cacheKeys } from "./cache";
 import { Sheet, Field } from "./Sheet";
 import { Select, OptionSheet } from "./Select";
 import { CalendarDaysIcon, CheckIcon, MoreVerticalIcon, PlusIcon, XIcon } from "./icons";
@@ -38,17 +39,6 @@ const dur = (sec: number) => {
 // The live rest clock stops counting after this long: the session was left open.
 const REST_CLOCK_MAX_S = 30 * 60;
 
-/** Re-renders every second while `on`, for the live rest clock. */
-function useNow(on: boolean) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!on) return;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [on]);
-  return now;
-}
-
 export function Train({
   onAuthError,
 }: {
@@ -57,31 +47,157 @@ export function Train({
   const s = useS();
   const { c } = useTheme();
   const insets = useSafeAreaInsets();
-  const [lib, setLib] = useState<TrainingLibrary | null>(null);
-  const [list, setList] = useState<MesoList | null>(null);
-  const [session, setSession] = useState<TrainingSession | null>(null);
+  // Paint cached training data immediately; hydrate cache runs at boot.
+  const [lib, setLib] = useState<TrainingLibrary | null>(
+    () => getCached<TrainingLibrary>(cacheKeys.trainingLibrary) ?? null,
+  );
+  const [list, setList] = useState<MesoList | null>(() => getCached<MesoList>(cacheKeys.trainingList) ?? null);
+  const [session, setSession] = useState<TrainingSession | null>(
+    () => getCached<TrainingSession | null>(cacheKeys.trainingSession) ?? null,
+  );
   const [tab, setTab] = useState<Tab>("workout");
   const [planning, setPlanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
+  // Callback prop via ref so the fetch effect never re-runs on identity change.
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
+  // Drops stale responses from an earlier load.
+  const seqRef = useRef(0);
+  const listRef = useRef<MesoList | null>(list);
+  listRef.current = list;
+
   const load = useCallback(async () => {
+    const seq = ++seqRef.current;
     try {
-      const [l, cur] = await Promise.all([mesocycles(), currentSession()]);
+      const b = await swr(cacheKeys.trainingBootstrap, () => trainingBootstrap());
+      if (seq !== seqRef.current) return;
+      setLib(b.library);
+      setCached(cacheKeys.trainingLibrary, b.library);
+      const l: MesoList = { mesocycles: b.mesocycles, active: b.active };
+      listRef.current = l;
       setList(l);
-      setSession(cur.active ? cur.session : null);
+      setCached(cacheKeys.trainingList, l);
+      const cur = b.current ?? null;
+      setSession(cur);
+      setCached(cacheKeys.trainingSession, cur);
       setError(null);
     } catch (e) {
+      if (seq !== seqRef.current) return;
       const err = e instanceof Error ? e : new Error(String(e));
-      if (err.message === "unauthorized") onAuthError(err);
-      else setError(err.message);
+      if (err.message === "unauthorized") onAuthErrorRef.current(err);
+      else if (!listRef.current) setError(err.message);
     }
-  }, [onAuthError]);
+  }, []);
 
   useEffect(() => {
     load();
-    trainingLibrary().then(setLib).catch(() => {});
-  }, [load]);
+    // `load` has no reactive dependencies (callback props live in refs), so
+    // this data fetch runs once per mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep the cache in step with optimistic session edits for the next mount.
+  useEffect(() => {
+    setCached(cacheKeys.trainingSession, session);
+  }, [session]);
+
+  const endMeso = useCallback(
+    async (id: string, status: "completed" | "abandoned") => {
+      const prev = listRef.current;
+      if (!prev) return;
+      const endedDate = todayLocal();
+      const next: MesoList = {
+        mesocycles: prev.mesocycles.map((m) => (m.id === id ? { ...m, status, endedDate } : m)),
+        active: prev.active?.id === id ? null : prev.active,
+      };
+      listRef.current = next;
+      setList(next);
+      setCached(cacheKeys.trainingList, next);
+      const prevDetail = getCached<MesoDetail>(cacheKeys.meso(id));
+      mutateCached<MesoDetail | undefined>(cacheKeys.meso(id), (m) => (m ? { ...m, status, endedDate } : m));
+      try {
+        await updateMesocycle(id, { status });
+        load();
+      } catch (e) {
+        listRef.current = prev;
+        setList(prev);
+        setCached(cacheKeys.trainingList, prev);
+        if (prevDetail) setCached(cacheKeys.meso(id), prevDetail);
+        else mutateCached<MesoDetail | undefined>(cacheKeys.meso(id), () => undefined);
+        throw e;
+      }
+    },
+    [load],
+  );
+
+  const deleteMeso = useCallback(async (id: string) => {
+    const prev = listRef.current;
+    if (!prev) return;
+    const next: MesoList = {
+      mesocycles: prev.mesocycles.filter((m) => m.id !== id),
+      active: prev.active?.id === id ? null : prev.active,
+    };
+    listRef.current = next;
+    setList(next);
+    setCached(cacheKeys.trainingList, next);
+    const prevDetail = getCached<MesoDetail>(cacheKeys.meso(id));
+    mutateCached<MesoDetail | undefined>(cacheKeys.meso(id), () => undefined);
+    try {
+      await deleteMesocycle(id);
+    } catch (e) {
+      listRef.current = prev;
+      setList(prev);
+      setCached(cacheKeys.trainingList, prev);
+      if (prevDetail) setCached(cacheKeys.meso(id), prevDetail);
+      throw e;
+    }
+  }, []);
+
+  const optimisticCreate = useCallback((placeholder: MesoSummary) => {
+    setPlanning(false);
+    setTab("workout");
+    const prev = listRef.current;
+    if (!prev) return;
+    const next: MesoList = { mesocycles: [placeholder, ...prev.mesocycles], active: placeholder };
+    listRef.current = next;
+    setList(next);
+    setCached(cacheKeys.trainingList, next);
+  }, []);
+
+  const finishCreate = useCallback(
+    (detail: MesoDetail, pendingId: string) => {
+      setCached(cacheKeys.meso(detail.id), detail);
+      const prev = listRef.current;
+      if (prev) {
+        const next: MesoList = {
+          mesocycles: prev.mesocycles.map((m) => (m.id === pendingId ? detail : m)),
+          active: prev.active?.id === pendingId ? detail : prev.active,
+        };
+        listRef.current = next;
+        setList(next);
+        setCached(cacheKeys.trainingList, next);
+      }
+      setTab("workout");
+      load();
+    },
+    [load],
+  );
+
+  const failCreate = useCallback((pendingId: string, message: string) => {
+    const prev = listRef.current;
+    if (prev) {
+      const next: MesoList = {
+        mesocycles: prev.mesocycles.filter((m) => m.id !== pendingId),
+        active: prev.active?.id === pendingId ? null : prev.active,
+      };
+      listRef.current = next;
+      setList(next);
+      setCached(cacheKeys.trainingList, next);
+    }
+    Alert.alert("Couldn’t create the mesocycle", message);
+  }, []);
 
   const refresh = async () => {
     setRefreshing(true);
@@ -99,11 +215,9 @@ export function Train({
       <MesoBuilder
         lib={lib}
         onCancel={() => setPlanning(false)}
-        onCreated={() => {
-          setPlanning(false);
-          setTab("workout");
-          load();
-        }}
+        onOptimisticCreate={optimisticCreate}
+        onCreated={finishCreate}
+        onFailed={failCreate}
       />
     );
   } else {
@@ -125,10 +239,18 @@ export function Train({
           </View>
         )}
         {active && tab === "workout" && session && (
-          <SessionView key={`${session.meso.id}:${session.week}:${session.day}`} lib={lib} session={session} summary={active} onSession={setSession} onDone={load} />
+          <SessionView
+            key={`${session.meso.id}:${session.week}:${session.day}`}
+            lib={lib}
+            session={session}
+            summary={active}
+            setSession={setSession}
+            onDone={load}
+          />
         )}
-        {active && tab === "plan" && <MesoPlan id={active.id} lib={lib} onEnded={load} />}
-        {(!active || tab === "mesocycles") && <MesoListView list={list} onPlan={() => setPlanning(true)} onChange={load} canPlan={!active} />}
+        {active && tab === "workout" && !session && <Text style={s.muted}>loading…</Text>}
+        {active && tab === "plan" && <MesoPlan id={active.id} lib={lib} onEnd={endMeso} />}
+        {(!active || tab === "mesocycles") && <MesoListView list={list} onPlan={() => setPlanning(true)} onDelete={deleteMeso} canPlan={!active} />}
       </>
     );
   }
@@ -148,17 +270,58 @@ export function Train({
 
 // ---- the workout -------------------------------------------------------------
 
+function computeProgress(s: TrainingSession): TrainingSession["progress"] {
+  const done = s.exercises.flatMap((e) => e.sets).filter((x) => x.done);
+  const repsDone = done.reduce((a, x) => a + (x.reps ?? 0), 0);
+  const volumeLb = done.reduce((a, x) => a + (x.weightLb ?? 0) * (x.reps ?? 0), 0);
+  const logged = done.map((x) => x.loggedAt).filter((t): t is number => t != null);
+  const lastSetAt = logged.length ? Math.max(...logged) : null;
+  const firstLogged = logged.length ? Math.min(...logged) : null;
+  const startedAt = s.progress.startedAt ?? firstLogged;
+  const elapsedS =
+    startedAt != null && lastSetAt != null ? Math.round((lastSetAt - startedAt) / 1000) : s.progress.elapsedS;
+  return { ...s.progress, setsDone: done.length, repsDone, volumeLb, lastSetAt, startedAt, elapsedS };
+}
+
+function replaceSetIn(s: TrainingSession, setId: string, next: TrainingSet): TrainingSession {
+  let touched = false;
+  const exercises = s.exercises.map((ex) => {
+    if (!ex.sets.some((x) => x.id === setId)) return ex;
+    touched = true;
+    return { ...ex, sets: ex.sets.map((x) => (x.id === setId ? next : x)) };
+  });
+  if (!touched) return s;
+  const withEx = { ...s, exercises };
+  return { ...withEx, progress: computeProgress(withEx) };
+}
+
+// Isolated 1Hz rest timer so only this tiny node re-renders every second
+// instead of the whole session + every exercise card.
+function RestClock({ lastSetAt }: { lastSetAt: number | null }) {
+  const s = useS();
+  const live = lastSetAt != null && Date.now() - lastSetAt < REST_CLOCK_MAX_S * 1000;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!live) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [live, lastSetAt]);
+  if (!live || lastSetAt == null) return null;
+  return <Text style={s.rest}>resting {dur(Math.max(0, Math.floor((now - lastSetAt) / 1000)))}</Text>;
+}
+
 function SessionView({
   lib,
-  session,
+  session: s,
   summary,
-  onSession,
+  setSession,
   onDone,
 }: {
   lib: TrainingLibrary | null;
   session: TrainingSession;
   summary: MesoSummary;
-  onSession: (s: TrainingSession) => void;
+  setSession: Dispatch<SetStateAction<TrainingSession | null>>;
   onDone: () => void;
 }) {
   const st = useS();
@@ -169,13 +332,116 @@ function SessionView({
   const [ask, setAsk] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const s = session;
+  const sessionRef = useRef(s);
+  sessionRef.current = s;
 
-  const reload = useCallback(async () => onSession(await getSession(s.meso.id, s.week, s.day)), [onSession, s.meso.id, s.week, s.day]);
+  const mutate = useCallback(
+    (fn: (cur: TrainingSession) => TrainingSession) =>
+      setSession((prev) => (prev ? fn(prev) : prev)),
+    [setSession],
+  );
+  const restore = useCallback((snap: TrainingSession) => setSession(snap), [setSession]);
+
+  // Optimistic set replace (log / unlog / edit): patch session locally.
+  const replaceSet = useCallback(
+    (setId: string, next: TrainingSet) => mutate((cur) => replaceSetIn(cur, setId, next)),
+    [mutate],
+  );
+
+  const addSetAction = useCallback(
+    async (slotId: string, week: number) => {
+      const snapshot = sessionRef.current;
+      const tempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      mutate((cur) => {
+        let found = false;
+        const exercises = cur.exercises.map((ex) => {
+          if (ex.slotId !== slotId) return ex;
+          found = true;
+          const position = ex.sets.reduce((m, x) => Math.max(m, x.position), 0) + 1;
+          const tempSet: TrainingSet = {
+            id: tempId,
+            position,
+            targetReps: null,
+            targetWeightLb: null,
+            targetRir: null,
+            weightLb: null,
+            reps: null,
+            done: false,
+            loggedAt: null,
+          };
+          return { ...ex, sets: [...ex.sets, tempSet] };
+        });
+        return found ? { ...cur, exercises } : cur;
+      });
+      try {
+        const r = await addSet(slotId, week);
+        replaceSet(tempId, r.set);
+      } catch (e) {
+        restore(snapshot);
+        throw e;
+      }
+    },
+    [mutate, replaceSet, restore],
+  );
+
+  const removeSetAction = useCallback(
+    async (slotId: string, setId: string) => {
+      const snapshot = sessionRef.current;
+      mutate((cur) => {
+        let found = false;
+        const exercises = cur.exercises.map((ex) => {
+          if (ex.slotId !== slotId) return ex;
+          found = true;
+          return { ...ex, sets: ex.sets.filter((x) => x.id !== setId) };
+        });
+        if (!found) return cur;
+        const withEx = { ...cur, exercises };
+        return { ...withEx, progress: computeProgress(withEx) };
+      });
+      try {
+        await deleteSet(setId);
+      } catch (e) {
+        restore(snapshot);
+        throw e;
+      }
+    },
+    [mutate, restore],
+  );
+
+  const swapAction = useCallback(
+    async (slotId: string, exerciseId: string, fromWeek: number) => {
+      const snapshot = sessionRef.current;
+      const info = lib?.exercises.find((e) => e.id === exerciseId);
+      mutate((cur) => {
+        let found = false;
+        const exercises = cur.exercises.map((ex) => {
+          if (ex.slotId !== slotId) return ex;
+          found = true;
+          return {
+            ...ex,
+            exerciseId,
+            exerciseName: info?.name ?? ex.exerciseName,
+            equipment: info?.equipment ?? ex.equipment,
+          };
+        });
+        return found ? { ...cur, exercises } : cur;
+      });
+      try {
+        await swapExercise(slotId, exerciseId, fromWeek);
+      } catch (e) {
+        restore(snapshot);
+        throw e;
+      }
+    },
+    [lib, mutate, restore],
+  );
+
+  const rateMuscle = useCallback((muscle: string) => setAsk(muscle), []);
+
   const open = async (week: number, day: number) => {
     setCalOpen(false);
     try {
-      onSession(await getSession(s.meso.id, week, day));
+      setSession(await getSession(s.meso.id, week, day));
     } catch (e) {
       setErr(errText(e));
     }
@@ -183,16 +449,17 @@ function SessionView({
 
   const p = s.progress;
   const live = !s.completed && p.lastSetAt != null && Date.now() - p.lastSetAt < REST_CLOCK_MAX_S * 1000;
-  const now = useNow(live);
-  const resting = live && p.lastSetAt != null ? Math.floor((now - p.lastSetAt) / 1000) : null;
 
   const finish = async () => {
+    const snapshot = sessionRef.current;
+    mutate((cur) => ({ ...cur, completed: true, completedAt: Date.now() }));
     setBusy(true);
     setErr(null);
     try {
       await completeSession(s.meso.id, s.week, s.day);
       onDone();
     } catch (e) {
+      restore(snapshot);
       setErr(errText(e));
     } finally {
       setBusy(false);
@@ -200,12 +467,15 @@ function SessionView({
   };
 
   const reopen = async () => {
+    const snapshot = sessionRef.current;
+    mutate((cur) => ({ ...cur, completed: false, completedAt: null }));
     setBusy(true);
     setErr(null);
     try {
       await uncompleteSession(s.meso.id, s.week, s.day);
       onDone();
     } catch (e) {
+      restore(snapshot);
       setErr(errText(e));
     } finally {
       setBusy(false);
@@ -243,11 +513,11 @@ function SessionView({
             {` · ${p.volumeLb.toLocaleString()} lb`}
           </Text>
         )}
-        {(p.avgRestS != null || resting != null) && (
+        {(p.avgRestS != null || live) && (
           <Text style={st.meta}>
             {p.avgRestS != null && `avg rest ${dur(p.avgRestS)}`}
-            {p.avgRestS != null && resting != null && " · "}
-            {resting != null && <Text style={st.rest}>resting {dur(resting)}</Text>}
+            {p.avgRestS != null && live && " · "}
+            <RestClock lastSetAt={p.lastSetAt} />
           </Text>
         )}
         {calOpen && <MesoCalendar summary={summary} at={{ week: s.week, day: s.day }} onPick={open} />}
@@ -259,11 +529,16 @@ function SessionView({
           <ExerciseCard
             key={ex.slotId}
             lib={lib}
-            session={s}
             ex={ex}
+            week={s.week}
+            targetRir={s.targetRir}
+            feedback={s.feedback.find((f) => f.muscle === ex.muscle)}
             showMuscle={firstOfMuscle}
-            onChanged={reload}
-            onRate={() => setAsk(ex.muscle)}
+            onReplaceSet={replaceSet}
+            onAddSet={addSetAction}
+            onRemoveSet={removeSetAction}
+            onSwap={swapAction}
+            onRate={rateMuscle}
           />
         );
       })}
@@ -296,9 +571,33 @@ function SessionView({
           current={s.feedback.find((f) => f.muscle === ask)}
           onClose={() => setAsk(null)}
           onSave={async (vals) => {
-            await setFeedback(s.meso.id, { week: s.week, day: s.day, muscle: ask, ...vals });
-            setAsk(null);
-            await reload();
+            const muscle = ask;
+            if (!muscle) return;
+            const snapshot = sessionRef.current;
+            mutate((cur) => {
+              const existing = cur.feedback.find((f) => f.muscle === muscle);
+              const updated: SessionFeedback = existing
+                ? { ...existing, ...vals }
+                : {
+                    muscle,
+                    soreness: vals.soreness ?? null,
+                    pump: vals.pump ?? null,
+                    jointPain: vals.jointPain ?? null,
+                    workload: vals.workload ?? null,
+                    askSoreness: false,
+                  };
+              const feedback = existing
+                ? cur.feedback.map((f) => (f.muscle === muscle ? updated : f))
+                : [...cur.feedback, updated];
+              return { ...cur, feedback };
+            });
+            try {
+              await setFeedback(s.meso.id, { week: s.week, day: s.day, muscle, ...vals });
+              setAsk(null);
+            } catch (e) {
+              restore(snapshot);
+              throw e;
+            }
           }}
         />
       )}
@@ -311,20 +610,30 @@ type Ex = TrainingSession["exercises"][number];
 type Field = "w" | "r";
 type Carry = { from: number; value: string };
 
-function ExerciseCard({
+const ExerciseCard = memo(function ExerciseCard({
   lib,
-  session,
   ex,
+  week,
+  targetRir,
+  feedback,
   showMuscle,
-  onChanged,
+  onReplaceSet,
+  onAddSet,
+  onRemoveSet,
+  onSwap,
   onRate,
 }: {
   lib: TrainingLibrary | null;
-  session: TrainingSession;
   ex: Ex;
+  week: number;
+  targetRir: number | null;
+  feedback: SessionFeedback | undefined;
   showMuscle: boolean;
-  onChanged: () => Promise<void>;
-  onRate: () => void;
+  onReplaceSet: (setId: string, next: TrainingSet) => void;
+  onAddSet: (slotId: string, week: number) => Promise<void>;
+  onRemoveSet: (slotId: string, setId: string) => Promise<void>;
+  onSwap: (slotId: string, exerciseId: string, fromWeek: number) => Promise<void>;
+  onRate: (muscle: string) => void;
 }) {
   const s = useS();
   const { c } = useTheme();
@@ -338,21 +647,23 @@ function ExerciseCard({
     const c = carry[field];
     return c && i > c.from && !typed[field].some((t) => t > c.from && t <= i) ? c.value : undefined;
   };
-  const onType = (field: Field, i: number, value: string) => {
+  const onType = useCallback((field: Field, i: number, value: string) => {
     setTyped((t) => (t[field].includes(i) ? t : { ...t, [field]: [...t[field], i] }));
     setCarry((c) => ({ ...c, [field]: { from: i, value } }));
-  };
+  }, []);
   const [err, setErr] = useState<string | null>(null);
-  const fb = session.feedback.find((f) => f.muscle === ex.muscle);
+  const fb = feedback;
   const last = ex.lastWeek.map((x) => `${x.weightLb ?? 0}×${x.reps ?? 0}`).join(", ");
-  const choices = (lib?.exercises ?? []).filter((e) => e.muscle === ex.muscle);
+  const choices = useMemo(
+    () => (lib?.exercises ?? []).filter((e) => e.muscle === ex.muscle),
+    [lib, ex.muscle],
+  );
   const muscleName = label(lib, ex.muscle);
 
   const act = async (fn: () => Promise<unknown>) => {
     setErr(null);
     try {
       await fn();
-      await onChanged();
     } catch (e) {
       setErr(errText(e));
     }
@@ -365,10 +676,12 @@ function ExerciseCard({
     { value: "rate", label: `Rate ${muscleName.toLowerCase()}` },
   ];
   const onAction = (a: string) => {
-    if (a === "add") act(() => addSet(ex.slotId, session.week));
-    else if (a === "remove") act(() => deleteSet(ex.sets[ex.sets.length - 1].id));
-    else if (a === "swap") setSwapping(true);
-    else if (a === "rate") onRate();
+    if (a === "add") act(() => onAddSet(ex.slotId, week));
+    else if (a === "remove") {
+      const lastSet = ex.sets[ex.sets.length - 1];
+      if (lastSet) act(() => onRemoveSet(ex.slotId, lastSet.id));
+    } else if (a === "swap") setSwapping(true);
+    else if (a === "rate") onRate(ex.muscle);
   };
 
   return (
@@ -388,20 +701,21 @@ function ExerciseCard({
         <View style={s.setRow}>
           <Text style={[s.setHead, s.setN]} />
           <Text style={[s.setHead, s.setCol]}>WEIGHT</Text>
-          <Text style={[s.setHead, s.setCol]}>REPS{session.targetRir != null ? ` · ${session.targetRir} RIR` : ""}</Text>
+          <Text style={[s.setHead, s.setCol]}>REPS{targetRir != null ? ` · ${targetRir} RIR` : ""}</Text>
           <Text style={[s.setHead, s.setLogCol]}>LOG</Text>
         </View>
         {ex.sets.map((set, i) => (
           <SetRow
             key={set.id}
+            index={i}
             n={i + 1}
             set={set}
             hint={ex.lastWeek[i] ?? ex.lastWeek[ex.lastWeek.length - 1]}
-            onChanged={onChanged}
+            onReplaceSet={onReplaceSet}
             onError={setErr}
             carryW={carried("w", i)}
             carryR={carried("r", i)}
-            onType={(field, value) => onType(field, i, value)}
+            onType={onType}
           />
         ))}
       </View>
@@ -415,31 +729,33 @@ function ExerciseCard({
         value={ex.exerciseId}
         onClose={() => setSwapping(false)}
         onPick={(id) => {
-          if (id !== ex.exerciseId) act(() => swapExercise(ex.slotId, id, session.week));
+          if (id !== ex.exerciseId) act(() => onSwap(ex.slotId, id, week));
         }}
       />
     </View>
   );
-}
+});
 
-function SetRow({
+const SetRow = memo(function SetRow({
   n,
+  index,
   set,
   hint,
-  onChanged,
+  onReplaceSet,
   onError,
   carryW,
   carryR,
   onType,
 }: {
   n: number;
+  index: number;
   set: TrainingSet;
   hint: { weightLb: number | null; reps: number | null } | undefined;
-  onChanged: () => Promise<void>;
+  onReplaceSet: (setId: string, next: TrainingSet) => void;
   onError: (e: string | null) => void;
   carryW: string | undefined;
   carryR: string | undefined;
-  onType: (field: Field, value: string) => void;
+  onType: (field: Field, i: number, value: string) => void;
 }) {
   const s = useS();
   const { c } = useTheme();
@@ -458,7 +774,7 @@ function SetRow({
   }, [carryR, set.done]);
   const type = (field: Field, value: string) => {
     (field === "w" ? setW : setR)(value);
-    onType(field, value);
+    onType(field, index, value);
   };
 
   const wHint = set.targetWeightLb ?? hint?.weightLb ?? null;
@@ -467,13 +783,32 @@ function SetRow({
   const save = async (done: boolean | undefined) => {
     const weight = w.trim() ? Number(w) : wHint;
     const reps = r.trim() ? Number(r) : rHint;
+    const prev = set;
+    let optimistic: TrainingSet;
+    let patch: { weightLb?: number | null; reps?: number | null; done?: boolean };
+    if (done === false) {
+      optimistic = { ...prev, done: false, loggedAt: null };
+      patch = { done: false };
+    } else if (reps != null) {
+      const isDone = done ? true : prev.done;
+      optimistic = {
+        ...prev,
+        weightLb: weight ?? 0,
+        reps,
+        done: isDone,
+        loggedAt: isDone && !prev.done ? Date.now() : prev.loggedAt,
+      };
+      patch = { weightLb: weight ?? 0, reps, ...(done ? { done: true } : {}) };
+    } else return;
     setBusy(true);
     onError(null);
+    // Optimistic: patch the session locally instead of refetching it.
+    onReplaceSet(prev.id, optimistic);
     try {
-      if (done === false) await updateSet(set.id, { done: false });
-      else if (reps != null) await updateSet(set.id, { weightLb: weight ?? 0, reps, ...(done ? { done: true } : {}) });
-      await onChanged();
+      const res = await updateSet(prev.id, patch);
+      onReplaceSet(prev.id, res.set ? { ...optimistic, ...res.set } : optimistic);
     } catch (e) {
+      onReplaceSet(prev.id, prev);
       onError(errText(e));
     } finally {
       setBusy(false);
@@ -531,7 +866,7 @@ function SetRow({
       )}
     </View>
   );
-}
+});
 
 type FbKey = "soreness" | "pump" | "jointPain" | "workload";
 
@@ -642,21 +977,40 @@ function MesoCalendar({ summary, at, onPick }: { summary: MesoSummary; at: { wee
 
 // ---- the plan: day layouts + weekly volume vs landmarks ----------------------
 
-function MesoPlan({ id, lib, onEnded }: { id: string; lib: TrainingLibrary | null; onEnded: () => void }) {
+function MesoPlan({
+  id,
+  lib,
+  onEnd,
+}: {
+  id: string;
+  lib: TrainingLibrary | null;
+  onEnd: (id: string, status: "completed" | "abandoned") => Promise<void>;
+}) {
   const s = useS();
-  const [m, setM] = useState<MesoDetail | null>(null);
+  // Seed from cache so switching to the Plan tab never flashes "loading…".
+  const [m, setM] = useState<MesoDetail | null>(() => getCached<MesoDetail>(cacheKeys.meso(id)) ?? null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
-    mesocycle(id).then(setM).catch(() => {});
+    let alive = true;
+    const cached = getCached<MesoDetail>(cacheKeys.meso(id));
+    if (cached) setM(cached);
+    mesocycle(id)
+      .then((d) => {
+        setCached(cacheKeys.meso(id), d);
+        if (alive) setM(d);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
   }, [id]);
   if (!m) return <Text style={s.meta}>loading…</Text>;
   const end = async (status: "completed" | "abandoned") => {
     setBusy(true);
     setErr(null);
     try {
-      await updateMesocycle(m.id, { status });
-      onEnded();
+      await onEnd(m.id, status);
     } catch (e) {
       setErr(errText(e));
     } finally {
@@ -744,7 +1098,17 @@ function VolumeRow({ v, planned }: { v: MesoDetail["volume"][number]; planned: b
 
 // ---- mesocycle list ------------------------------------------------------------
 
-function MesoListView({ list, onPlan, onChange, canPlan }: { list: MesoList; onPlan: () => void; onChange: () => void; canPlan: boolean }) {
+function MesoListView({
+  list,
+  onPlan,
+  onDelete,
+  canPlan,
+}: {
+  list: MesoList;
+  onPlan: () => void;
+  onDelete: (id: string) => Promise<void>;
+  canPlan: boolean;
+}) {
   const s = useS();
   const { c } = useTheme();
   const [busy, setBusy] = useState<string | null>(null);
@@ -758,8 +1122,7 @@ function MesoListView({ list, onPlan, onChange, canPlan }: { list: MesoList; onP
         onPress: async () => {
           setBusy(m.id);
           try {
-            await deleteMesocycle(m.id);
-            onChange();
+            await onDelete(m.id);
           } catch (e) {
             Alert.alert("Couldn’t delete the mesocycle", errText(e));
           } finally {
@@ -826,7 +1189,19 @@ function MesoListView({ list, onPlan, onChange, canPlan }: { list: MesoList; onP
 type DraftDay = { label: string; slots: { muscle: string; exerciseId: string }[] };
 const WEEK_OPTS = [3, 4, 5, 6, 7, 8].map((n) => ({ value: String(n), label: `${n} weeks (${n - 1} + deload)` }));
 
-function MesoBuilder({ lib, onCancel, onCreated }: { lib: TrainingLibrary; onCancel: () => void; onCreated: () => void }) {
+function MesoBuilder({
+  lib,
+  onCancel,
+  onOptimisticCreate,
+  onCreated,
+  onFailed,
+}: {
+  lib: TrainingLibrary;
+  onCancel: () => void;
+  onOptimisticCreate: (placeholder: MesoSummary) => void;
+  onCreated: (detail: MesoDetail, pendingId: string) => void;
+  onFailed: (pendingId: string, message: string) => void;
+}) {
   const s = useS();
   const { c } = useTheme();
   const firstFor = useCallback(
@@ -875,17 +1250,48 @@ function MesoBuilder({ lib, onCancel, onCreated }: { lib: TrainingLibrary; onCan
   const create = async () => {
     setErr(null);
     if (days.some((d) => !d.slots.length)) return setErr("every day needs at least one muscle group");
+    const nWeeks = Number(weeks);
+    const plan: MesoPlanDay[] = days.map((d) => ({
+      label: d.label.trim() || undefined,
+      slots: d.slots.map((x) => ({ muscle: x.muscle, exerciseId: x.exerciseId || undefined })),
+    }));
+    const pendingId = `pending-${Date.now()}`;
+    const templateName = lib.templates.find((t) => t.key === template)?.name ?? "mesocycle";
+    const muscles = [...new Set(plan.flatMap((d) => d.slots.map((x) => x.muscle)))];
+    const placeholder: MesoSummary = {
+      id: pendingId,
+      name: name.trim() || templateName,
+      weeks: nWeeks,
+      daysPerWeek: plan.length,
+      startDate: todayLocal(),
+      status: "active",
+      endedDate: null,
+      notes: null,
+      sessionsDone: 0,
+      sessionsTotal: nWeeks * plan.length,
+      next: plan.length ? { week: 1, day: 1, label: plan[0]?.label ?? null } : null,
+      muscles,
+      calendar: Array.from({ length: nWeeks }, (_, wi) => ({
+        week: wi + 1,
+        rir: null,
+        deload: nWeeks > 1 && wi === nWeeks - 1,
+        days: plan.map((d, di) => ({ day: di + 1, label: d.label ?? null, done: false, scheduled: true })),
+      })),
+    };
     setBusy(true);
+    // Optimistically close the builder and show the new mesocycle; reconcile
+    // once the server returns its real id and session.
+    onOptimisticCreate(placeholder);
     try {
-      const plan: MesoPlanDay[] = days.map((d) => ({
-        label: d.label.trim() || undefined,
-        slots: d.slots.map((x) => ({ muscle: x.muscle, exerciseId: x.exerciseId || undefined })),
-      }));
-      await createMesocycle(todayLocal(), { name: name.trim() || undefined, weeks: Number(weeks), template: template || undefined, days: plan });
-      onCreated();
+      const r = await createMesocycle(todayLocal(), {
+        name: name.trim() || undefined,
+        weeks: nWeeks,
+        template: template || undefined,
+        days: plan,
+      });
+      onCreated(r.mesocycle, pendingId);
     } catch (e) {
-      setErr(errText(e));
-    } finally {
+      onFailed(pendingId, errText(e));
       setBusy(false);
     }
   };

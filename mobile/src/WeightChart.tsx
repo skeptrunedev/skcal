@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { View, Text, StyleSheet } from "react-native";
 import Svg, { Path } from "react-native-svg";
 import { makeStyles, useTheme } from "./theme";
@@ -24,33 +24,46 @@ function emaSeries(values: number[]): number[] {
  * (not a fixed viewBox) so it fills a wide landscape card instead of
  * letterboxing inside it, with strokes that stay round.
  */
-export function WeightChart({ trend, height = 110 }: { trend: { ts: number; kg: number }[]; height?: number }) {
+export const WeightChart = memo(function WeightChart({
+  trend,
+  height = 110,
+}: {
+  trend: { ts: number; kg: number }[];
+  height?: number;
+}) {
   const { c } = useTheme();
   const s = useS();
   const [W, setW] = useState(0);
   const H = height;
-  if (trend.length < 2) return <View style={{ height: H }} />;
-  const xs = trend.map((p) => p.ts);
-  const ys = trend.map((p) => kgToLb(p.kg));
-  const smooth = emaSeries(ys);
-  const x0 = Math.min(...xs), x1 = Math.max(...xs);
-  const y0 = Math.min(...ys, ...smooth) - 0.4, y1 = Math.max(...ys, ...smooth) + 0.4;
-  // 2px inset keeps the 2.5px trend stroke from clipping at the edges.
-  const px = (t: number) => 2 + ((t - x0) / (x1 - x0 || 1)) * (W - 4);
-  const py = (v: number) => 2 + (H - 4) - ((v - y0) / (y1 - y0 || 1)) * (H - 4);
-  const toPath = (vals: number[]) =>
-    vals.map((v, i) => `${i ? "L" : "M"} ${px(xs[i]).toFixed(1)} ${py(v).toFixed(1)}`).join(" ");
-  const scalePath = toPath(ys);
-  const trendPath = toPath(smooth);
-  const area = `${trendPath} L ${px(x1).toFixed(1)} ${H} L ${px(x0).toFixed(1)} ${H} Z`;
+  // Path strings only change when the data or measured width changes.
+  const paths = useMemo(() => {
+    if (trend.length < 2) return null;
+    const xs = trend.map((p) => p.ts);
+    const ys = trend.map((p) => kgToLb(p.kg));
+    const smooth = emaSeries(ys);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs);
+    const y0 = Math.min(...ys, ...smooth) - 0.4, y1 = Math.max(...ys, ...smooth) + 0.4;
+    // 2px inset keeps the 2.5px trend stroke from clipping at the edges.
+    const px = (t: number) => 2 + ((t - x0) / (x1 - x0 || 1)) * (W - 4);
+    const py = (v: number) => 2 + (H - 4) - ((v - y0) / (y1 - y0 || 1)) * (H - 4);
+    const toPath = (vals: number[]) =>
+      vals.map((v, i) => `${i ? "L" : "M"} ${px(xs[i]).toFixed(1)} ${py(v).toFixed(1)}`).join(" ");
+    const trendPath = toPath(smooth);
+    return {
+      scalePath: toPath(ys),
+      trendPath,
+      area: `${trendPath} L ${px(x1).toFixed(1)} ${H} L ${px(x0).toFixed(1)} ${H} Z`,
+    };
+  }, [trend, W, H]);
+  if (!paths) return <View style={{ height: H }} />;
   return (
     <>
       <View style={{ height: H }} onLayout={(e) => setW(Math.round(e.nativeEvent.layout.width))}>
         {W > 0 && (
           <Svg width={W} height={H}>
-            <Path d={area} fill={c.amber} opacity={0.16} />
-            <Path d={scalePath} stroke={c.muted} strokeWidth={1} opacity={0.55} fill="none" strokeLinejoin="round" strokeLinecap="round" />
-            <Path d={trendPath} stroke={c.amber} strokeWidth={2.5} fill="none" strokeLinejoin="round" strokeLinecap="round" />
+            <Path d={paths.area} fill={c.amber} opacity={0.16} />
+            <Path d={paths.scalePath} stroke={c.muted} strokeWidth={1} opacity={0.55} fill="none" strokeLinejoin="round" strokeLinecap="round" />
+            <Path d={paths.trendPath} stroke={c.amber} strokeWidth={2.5} fill="none" strokeLinejoin="round" strokeLinecap="round" />
           </Svg>
         )}
       </View>
@@ -62,7 +75,7 @@ export function WeightChart({ trend, height = 110 }: { trend: { ts: number; kg: 
       </View>
     </>
   );
-}
+});
 
 const useS = makeStyles((c) =>
   StyleSheet.create({

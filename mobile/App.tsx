@@ -12,16 +12,19 @@ import {
   billing as fetchBilling,
   getSettings,
   updateSettings,
-  listConversations,
+  listConversationSummaries,
+  getConversation,
   deleteConversation,
   deleteAccount,
   todayLocal,
   ChatMessage,
-  Conversation,
+  ConversationSummary,
+  ConversationDetail,
   Dashboard,
   Billing,
   AppMode,
 } from "./src/api";
+import { hydrateCache, clearCache, getCached, setCached, mutateCached, swr, cacheKeys } from "./src/cache";
 import { SignIn } from "./src/SignIn";
 import { Today } from "./src/Today";
 import { Agent } from "./src/Agent";
@@ -94,15 +97,19 @@ function Shell() {
   const [refreshKey, setRefreshKey] = useState(0);
 
   // Agent conversation history — lives up here (like the web app) so the
-  // drawer and the chat view share one state.
-  const [conversations, setConversations] = useState<Conversation[]>([]);
+  // drawer and the chat view share one state. The drawer only needs titles and
+  // timestamps; messages are fetched lazily when a chat is opened.
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [search, setSearch] = useState("");
   const nonce = useRef(0);
   const [session, setSession] = useState<Session>({ key: "new-0", convId: null, messages: [] });
 
   const loadConversations = useCallback(async () => {
+    const key = cacheKeys.conversations;
+    const cached = getCached<ConversationSummary[]>(key);
+    if (cached) setConversations(cached);
     try {
-      setConversations(await listConversations());
+      setConversations(await swr(key, () => listConversationSummaries()));
     } catch {
       /* history is best-effort */
     }
@@ -111,10 +118,22 @@ function Shell() {
   useEffect(() => {
     // Never leave the app on a blank boot screen: if secure storage throws
     // (locked keychain, unsigned build), fall through to sign-in instead.
-    getToken()
-      .then((t) => setAuthed(!!t))
-      .catch((e) => console.warn("token read failed, showing sign in:", e))
-      .finally(() => setReady(true));
+    // Hydrate the cache in parallel with reading the token.
+    let alive = true;
+    Promise.all([
+      getToken().catch((e) => {
+        console.warn("token read failed, showing sign in:", e);
+        return null;
+      }),
+      hydrateCache().catch(() => {}),
+    ]).then(([t]) => {
+      if (!alive) return;
+      setAuthed(!!t);
+      setReady(true);
+    });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   // Deep-link session injection: `skcal://session?token=…` stores the token and
@@ -138,7 +157,6 @@ function Shell() {
     if (!authed) return;
     whoami().then((w) => setEmail(w.email)).catch(() => {});
     profileImage().then(setAvatarImage).catch(() => {});
-    fetchBilling().then(setBilling).catch(() => {});
     getSettings()
       .then((st) => {
         setMode(st.mode);
@@ -147,18 +165,23 @@ function Shell() {
       })
       .catch(() => {});
     loadConversations();
+    // Billing and StoreKit reconciliation aren't needed for the first screen;
+    // let them start after the initial paint.
+    const deferred = setTimeout(() => {
+      fetchBilling().then(setBilling).catch(() => {});
+      reconcilePendingTransactions().catch(() => {
+        /* boot-time reconciliation is best-effort */
+      });
+    }, 300);
+    return () => clearTimeout(deferred);
   }, [authed, loadConversations]);
 
   // StoreKit renewals, refunds, and revocations on an App Store subscription
   // bought before skcal went free. Anything that lands while the app is open
   // goes to /api/apple/verify immediately rather than waiting on an App Store
-  // Server Notification round trip, then the Billing item is refetched. Also
-  // sweeps up transactions an earlier failed verify left unfinished.
+  // Server Notification round trip, then the Billing item is refetched.
   useEffect(() => {
     if (!authed) return;
-    reconcilePendingTransactions().catch(() => {
-      /* boot-time reconciliation is best-effort */
-    });
     return watchTransactions(() => {
       fetchBilling().then(setBilling).catch(() => {});
     });
@@ -179,6 +202,7 @@ function Shell() {
   const signOut = useCallback(async () => {
     setDrawerOpen(false);
     await setToken(null);
+    await clearCache().catch(() => {});
     setEmail(null);
     setAvatarImage(null);
     setBilling(null);
@@ -253,27 +277,53 @@ function Shell() {
     setSession({ key: `new-${nonce.current}`, convId: null, messages: [] });
     navigate("coach");
   };
-  const openConversation = (c: Conversation) => {
-    setSession({ key: c.id, convId: c.id, messages: c.messages });
-    navigate("coach");
+  const openConversation = async (c: ConversationSummary) => {
+    const key = cacheKeys.conversation(c.id);
+    const show = (detail: ConversationDetail) => {
+      setSession({ key: c.id, convId: c.id, messages: detail.messages });
+      setDrawerOpen(false);
+      setView("coach");
+    };
+    const cached = getCached<ConversationDetail>(key);
+    if (cached) {
+      show(cached);
+      // Refresh the cached copy quietly for next time.
+      getConversation(c.id)
+        .then((detail) => setCached(key, detail))
+        .catch(() => {});
+      return;
+    }
+    try {
+      const detail = await getConversation(c.id);
+      setCached(key, detail);
+      show(detail);
+    } catch (e) {
+      Alert.alert("Couldn’t open the conversation", e instanceof Error ? e.message : String(e));
+    }
   };
   const removeConversation = async (id: string) => {
-    try {
-      await deleteConversation(id);
-    } catch {
-      /* ignore */
-    }
+    const prev = conversations;
+    setConversations(prev.filter((c) => c.id !== id));
+    mutateCached<ConversationSummary[]>(cacheKeys.conversations, (cur) => (cur ? cur.filter((c) => c.id !== id) : cur));
+    mutateCached<ConversationDetail | undefined>(cacheKeys.conversation(id), () => undefined);
     if (session.convId === id) {
       nonce.current += 1;
       setSession({ key: `new-${nonce.current}`, convId: null, messages: [] });
     }
-    loadConversations();
+    try {
+      await deleteConversation(id);
+    } catch (e) {
+      setConversations(prev);
+      mutateCached<ConversationSummary[]>(cacheKeys.conversations, () => prev);
+      Alert.alert("Couldn’t delete the conversation", e instanceof Error ? e.message : String(e));
+    }
   };
   // First turn persisted server-side: adopt the id and refresh the list.
   // During setup, re-read settings: the agent finishes onboarding (and may
   // switch the app to workouts only) from inside the conversation.
   const onPersisted = (id: string) => {
     setSession((s) => (s.convId ? s : { ...s, convId: id }));
+    mutateCached<ConversationDetail | undefined>(cacheKeys.conversation(id), () => undefined);
     loadConversations();
     if (onboarded === false)
       getSettings()
@@ -305,18 +355,15 @@ function Shell() {
     );
 
   const q = search.trim().toLowerCase();
-  const filtered = q
-    ? conversations.filter(
-        (c) =>
-          c.title.toLowerCase().includes(q) ||
-          c.messages.some((m) => typeof m.content === "string" && m.content.toLowerCase().includes(q)),
-      )
-    : conversations;
+  const filtered = q ? conversations.filter((c) => c.title.toLowerCase().includes(q)) : conversations;
 
-  const onAuthError = async () => {
+  // Stable identity: Today stores this in a ref, but a useCallback here keeps
+  // the contract explicit and prevents accidental effect churn.
+  const onAuthError = useCallback(async () => {
     await setToken(null);
+    await clearCache().catch(() => {});
     setAuthed(false);
-  };
+  }, []);
 
   return (
     <View style={s.root}>
@@ -419,6 +466,12 @@ function Shell() {
 
 export default function App() {
   useOtaUpdates();
+  // Kick off the cache hydrate and token read while ThemeProvider resolves its
+  // stored preference, instead of waiting for the Shell to mount serially.
+  useEffect(() => {
+    hydrateCache().catch(() => {});
+    getToken().catch(() => {});
+  }, []);
   return (
     <SafeAreaProvider>
       <ThemeProvider>

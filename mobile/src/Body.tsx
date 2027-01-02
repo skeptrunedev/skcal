@@ -139,7 +139,7 @@ export function Body({
     </View>
   );
 
-  const historyCard = <WeighInsCard weights={weights} onSaved={load} />;
+  const historyCard = <WeighInsCard weights={weights} onOptimistic={setWeights} />;
 
   return (
     <>

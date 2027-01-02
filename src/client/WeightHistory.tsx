@@ -1,41 +1,44 @@
-import { useCallback, useEffect, useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { kgToLb } from "../shared/types";
 import { api } from "./api";
 import type { WeightReading } from "./api";
+import { CACHE_KEYS, getCached, mutateCache, restoreCache, useResource } from "./cache";
 
 const fmtDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 const PAGE = 7;
 
 export function WeightHistory() {
-  const [rows, setRows] = useState<WeightReading[] | null>(null);
+  const key = CACHE_KEYS.weights;
+  const { data: rows } = useResource<WeightReading[]>(key, (signal) => api.weightList(signal), { staleTime: 30_000 });
   const [editing, setEditing] = useState<number | null>(null);
+  const editingRef = useRef<number | null>(null);
   const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
   // 0 = the newest PAGE readings; higher pages walk back in time.
   const [page, setPage] = useState(0);
 
-  const load = useCallback(() => {
-    api.weightList().then(setRows).catch(() => setRows([]));
-  }, []);
-  useEffect(load, [load]);
+  const stopEditing = () => {
+    editingRef.current = null;
+    setEditing(null);
+  };
 
   // Close the editor, persisting only if the note actually changed. Called on
   // Enter, on Save, and on blur (tap/click off) so the input always goes away.
   async function closeNote(id: number, currentNote: string | null) {
-    if (editing !== id) return;
+    if (editingRef.current !== id) return;
     const next = draft.trim();
     if (next === (currentNote ?? "")) {
-      setEditing(null);
+      stopEditing();
       return;
     }
-    setBusy(true);
+    const prev = getCached<WeightReading[]>(key);
+    const note = next || null;
+    mutateCache<WeightReading[]>(key, (list = []) => list.map((r) => (r.id === id ? { ...r, note } : r)));
+    stopEditing();
     try {
-      await api.setWeightNote(id, next || null);
-      setEditing(null);
-      load();
-    } finally {
-      setBusy(false);
+      await api.setWeightNote(id, note);
+    } catch {
+      restoreCache(key, prev);
     }
   }
 
@@ -69,14 +72,13 @@ export function WeightHistory() {
                   <input
                     autoFocus
                     value={draft}
-                    disabled={busy}
                     onChange={(e) => setDraft(e.target.value)}
                     placeholder="add a note…"
                     maxLength={500}
                     onBlur={() => closeNote(r.id, r.note)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") closeNote(r.id, r.note);
-                      if (e.key === "Escape") setEditing(null);
+                      if (e.key === "Escape") stopEditing();
                     }}
                   />
                 </div>
@@ -84,6 +86,7 @@ export function WeightHistory() {
                 <button
                   className="note-edit-trigger"
                   onClick={() => {
+                    editingRef.current = r.id;
                     setEditing(r.id);
                     setDraft(r.note ?? "");
                   }}

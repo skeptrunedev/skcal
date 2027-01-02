@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { View, Text, ScrollView, RefreshControl, StyleSheet, Pressable, Alert, Platform, type DimensionValue, AppState } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { makeStyles, useTheme } from "./theme";
 import {
-  dashboard, Dashboard, kgToLb, cmToIn, listReminders, deleteReminder, setReminderEnabled, Reminder,
-  listMeals, Meal, todayLocal, listWeight, WeightReading, listWorkouts, Workout,
+  dashboardBundle, Dashboard, DashboardBundle, kgToLb, cmToIn, deleteReminder, setReminderEnabled, Reminder,
+  listMeals, listReminders, Meal, todayLocal, listWeight, WeightReading, listWorkouts, Workout,
 } from "./api";
+import { getCached, setCached, mutateCached, swr, subscribeCache, cacheKeys } from "./cache";
 import { healthSupported, isHealthConnected, connectAppleHealth, syncAppleHealth } from "./health";
 import { XIcon, ChevronLeftIcon, ChevronRightIcon } from "./icons";
 import { WeightChart } from "./WeightChart";
@@ -18,8 +19,25 @@ import { useContentWidth, COMPACT_WIDTH } from "./layout";
 import { weeklyDeltaLb, weightInsight } from "./weight";
 import { shiftDay, dayLabel } from "./dates";
 
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 // Fallback targets until a phase or the targets endpoint sets real ones, as
 // on the web dashboard.
+
+// Hoisted per-timezone formatters (Intl.DateTimeFormat construction is costly
+// and fmtWhen runs for every reminder on every render).
+const TZ_FORMATTERS = new Map<string, Intl.DateTimeFormat | null>();
+function tzFormatter(tz: string): Intl.DateTimeFormat | null {
+  if (TZ_FORMATTERS.has(tz)) return TZ_FORMATTERS.get(tz) ?? null;
+  try {
+    const f = new Intl.DateTimeFormat(undefined, { timeZone: tz, timeZoneName: "short" });
+    TZ_FORMATTERS.set(tz, f);
+    return f;
+  } catch {
+    TZ_FORMATTERS.set(tz, null);
+    return null;
+  }
+}
 
 // "08:00" in the reminder's tz → "8:00 AM CDT · weekdays" style, mirroring the
 // web card. Hermes ships Intl, but guard timeZoneName and fall back to the raw
@@ -30,10 +48,7 @@ function fmtWhen(r: Reminder): string {
   const h12 = h % 12 || 12;
   let zone = r.tz;
   try {
-    zone =
-      new Intl.DateTimeFormat(undefined, { timeZone: r.tz, timeZoneName: "short" })
-        .formatToParts(new Date())
-        .find((p) => p.type === "timeZoneName")?.value ?? r.tz;
+    zone = tzFormatter(r.tz)?.formatToParts(new Date()).find((p) => p.type === "timeZoneName")?.value ?? r.tz;
   } catch {
     // keep the raw tz string
   }
@@ -41,17 +56,29 @@ function fmtWhen(r: Reminder): string {
   return `${h12}:${String(m).padStart(2, "0")} ${ampm} ${zone} · ${days}`;
 }
 
+type RemindersData = { reminders: Reminder[]; phoneLinked: boolean };
+
 // Reminders the agents set up — manageable here, creation stays conversational.
-function RemindersCard({ data, onChanged }: { data: { reminders: Reminder[]; phoneLinked: boolean }; onChanged: () => void }) {
+const RemindersCard = memo(function RemindersCard({
+  data,
+  onOptimistic,
+}: {
+  data: RemindersData;
+  onOptimistic: (next: RemindersData) => void;
+}) {
   const s = useS();
   const { c } = useTheme();
   const [busy, setBusy] = useState<string | null>(null);
 
   const toggle = async (r: Reminder) => {
+    const prev = data;
+    onOptimistic({ ...data, reminders: data.reminders.map((x) => (x.id === r.id ? { ...x, enabled: !r.enabled } : x)) });
     setBusy(r.id);
     try {
       await setReminderEnabled(r.id, !r.enabled);
-      onChanged();
+    } catch (e) {
+      onOptimistic(prev);
+      Alert.alert("Couldn’t update reminder", errText(e));
     } finally {
       setBusy(null);
     }
@@ -63,10 +90,14 @@ function RemindersCard({ data, onChanged }: { data: { reminders: Reminder[]; pho
         text: "Delete",
         style: "destructive",
         onPress: async () => {
+          const prev = data;
+          onOptimistic({ ...data, reminders: data.reminders.filter((x) => x.id !== r.id) });
           setBusy(r.id);
           try {
             await deleteReminder(r.id);
-            onChanged();
+          } catch (e) {
+            onOptimistic(prev);
+            Alert.alert("Couldn’t delete reminder", errText(e));
           } finally {
             setBusy(null);
           }
@@ -112,12 +143,12 @@ function RemindersCard({ data, onChanged }: { data: { reminders: Reminder[]; pho
       )}
     </View>
   );
-}
+});
 
 // Apple Health connect/status card. iOS-native only: the web sim gets a single
 // muted line (the module never loads there — see src/health.ts), and Android
 // doesn't render the card at all.
-function AppleHealthCard({
+const AppleHealthCard = memo(function AppleHealthCard({
   connected,
   lastSync,
   onConnect,
@@ -180,6 +211,23 @@ function AppleHealthCard({
       {body}
     </View>
   );
+});
+
+/** One request for the whole day; falls back to side endpoints if an older
+ * worker doesn't return the bundle fields yet. */
+async function fetchDashboardFull(day: string): Promise<DashboardBundle> {
+  const key = cacheKeys.dashboard(day);
+  const b = await swr(key, () => dashboardBundle(day));
+  if (b.meals !== undefined && b.weights !== undefined && b.workouts !== undefined && b.reminders !== undefined) return b;
+  const [mealsR, weightsR, workoutsR, remindersR] = await Promise.all([
+    b.meals ?? listMeals(day),
+    b.weights ?? listWeight(),
+    b.workouts ?? listWorkouts(day),
+    b.reminders ?? listReminders(),
+  ]);
+  const full: DashboardBundle = { ...b, meals: mealsR, weights: weightsR, workouts: workoutsR, reminders: remindersR };
+  setCached(key, full);
+  return full;
 }
 
 export function Today({
@@ -210,87 +258,185 @@ export function Today({
   const [meals, setMeals] = useState<Meal[] | null>(null);
   const [weights, setWeights] = useState<WeightReading[] | null>(null);
   const [workouts, setWorkouts] = useState<Workout[] | null>(null);
-  const [reminders, setReminders] = useState<{ reminders: Reminder[]; phoneLinked: boolean } | null>(null);
+  const [reminders, setReminders] = useState<RemindersData | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [healthConnected, setHealthConnected] = useState(false);
   const [healthSync, setHealthSync] = useState<{ weights: number; workouts: number } | null>(null);
 
-  const loadReminders = useCallback(async () => {
-    try {
-      setReminders(await listReminders());
-    } catch {
-      setReminders({ reminders: [], phoneLinked: false });
-    }
+  // Callback props live in refs so the fetch effects don't re-run when the
+  // shell recreates a handler (the old inline onAuthError caused an infinite
+  // refetch loop).
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
+  const onDashboardRef = useRef(onDashboard);
+  onDashboardRef.current = onDashboard;
+  // Drops responses from a day the user already navigated away from.
+  const seqRef = useRef(0);
+  const lastLoadedAtRef = useRef(0);
+
+  const applyBundle = useCallback((b: DashboardBundle, seq?: number) => {
+    if (seq != null && seq !== seqRef.current) return;
+    setData(b);
+    if (b.meals !== undefined) setMeals(b.meals);
+    if (b.weights !== undefined) setWeights(b.weights);
+    if (b.workouts !== undefined) setWorkouts(b.workouts);
+    if (b.reminders !== undefined) setReminders(b.reminders);
+    onDashboardRef.current(b);
+    setError(null);
   }, []);
+  const applyBundleRef = useRef(applyBundle);
+  applyBundleRef.current = applyBundle;
 
-  const loadMeals = useCallback(async () => {
+  const revalidate = useCallback(async () => {
+    const seq = ++seqRef.current;
     try {
-      setMeals(await listMeals(day));
-    } catch {
-      setMeals((m) => m ?? []);
-    }
-  }, [day]);
-
-  const loadWeights = useCallback(async () => {
-    try {
-      setWeights(await listWeight());
-    } catch {
-      setWeights((w) => w ?? []);
-    }
-  }, []);
-
-  const loadWorkouts = useCallback(async () => {
-    try {
-      setWorkouts(await listWorkouts(day));
-    } catch {
-      setWorkouts((w) => w ?? []);
-    }
-  }, [day]);
-
-  const load = useCallback(async () => {
-    const side = Promise.all(
-      workoutOnly ? [loadReminders(), loadWorkouts()] : [loadReminders(), loadMeals(), loadWeights(), loadWorkouts()],
-    );
-    // Pull new Apple Health samples first (no-op when not connected / not iOS)
-    // so a fresh weigh-in shows up in the dashboard fetch below.
-    try {
-      const synced = await syncAppleHealth({ weights: !workoutOnly });
-      setHealthConnected(synced != null);
-      if (synced) setHealthSync(synced);
-    } catch {
-      // never let HealthKit trouble block the dashboard
-    }
-    try {
-      const d = await dashboard(day);
-      setData(d);
-      onDashboard(d);
-      setError(null);
+      const full = await fetchDashboardFull(day);
+      if (seq !== seqRef.current) return;
+      lastLoadedAtRef.current = Date.now();
+      applyBundle(full, seq);
     } catch (e) {
-      const err = e instanceof Error ? e : new Error(String(e));
-      if (err.message === "unauthorized") onAuthError(err);
-      else setError(err.message);
+      if (seq !== seqRef.current) return;
+      if (e instanceof Error && e.message === "unauthorized") onAuthErrorRef.current(e);
     }
-    await side;
-  }, [day, workoutOnly, onAuthError, onDashboard, loadReminders, loadMeals, loadWeights, loadWorkouts]);
+  }, [day, applyBundle]);
+
+  // SWR load + background Apple Health sync. Depends only on the day/mode/
+  // refresh key; HealthKit never blocks the dashboard.
+  useEffect(() => {
+    const key = cacheKeys.dashboard(day);
+    const seq = ++seqRef.current;
+    const cached = getCached<DashboardBundle>(key);
+    if (cached) {
+      setData(cached);
+      setMeals(cached.meals ?? null);
+      setWeights(cached.weights ?? null);
+      setWorkouts(cached.workouts ?? null);
+      setReminders(cached.reminders ?? null);
+      onDashboardRef.current(cached);
+      setError(null);
+    } else {
+      setData(null);
+      setMeals(null);
+      setWeights(null);
+      setWorkouts(null);
+      setReminders(null);
+    }
+
+    (async () => {
+      try {
+        const full = await fetchDashboardFull(day);
+        if (seq !== seqRef.current) return;
+        lastLoadedAtRef.current = Date.now();
+        applyBundleRef.current(full, seq);
+      } catch (e) {
+        if (seq !== seqRef.current) return;
+        const err = e instanceof Error ? e : new Error(String(e));
+        if (err.message === "unauthorized") onAuthErrorRef.current(err);
+        else if (!cached) setError(err.message);
+      }
+    })();
+
+    // Pull new Apple Health samples in the background after the dashboard is
+    // already on its way; only revalidate when something new landed.
+    if (Platform.OS !== "web") {
+      syncAppleHealth({ weights: !workoutOnly })
+        .then((synced) => {
+          if (seq !== seqRef.current || !synced) return;
+          setHealthConnected(true);
+          setHealthSync(synced);
+          if (synced.weights > 0 || synced.workouts > 0) {
+            fetchDashboardFull(day)
+              .then((full) => {
+                if (seq !== seqRef.current) return;
+                lastLoadedAtRef.current = Date.now();
+                applyBundleRef.current(full, seq);
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          // never let HealthKit trouble block the dashboard
+        });
+    }
+  }, [day, workoutOnly, refreshKey]);
+
+  // Keep the screen in sync when the add sheet patches the cached bundle
+  // directly (optimistic weigh-in / measurement add).
+  useEffect(() => {
+    const key = cacheKeys.dashboard(day);
+    return subscribeCache((changed) => {
+      if (changed !== key) return;
+      const cached = getCached<DashboardBundle>(key);
+      if (!cached) return;
+      setData(cached);
+      setMeals(cached.meals ?? null);
+      setWeights(cached.weights ?? null);
+      setWorkouts(cached.workouts ?? null);
+      setReminders(cached.reminders ?? null);
+      onDashboardRef.current(cached);
+    });
+  }, [day]);
+
+  // Reflect the persisted Health connection right away so the card doesn't
+  // flash the CONNECT button before the first sync resolves.
+  useEffect(() => {
+    isHealthConnected().then(setHealthConnected).catch(() => {});
+  }, []);
 
   // A meal edit or removal changes both the list and the day's totals.
-  const reloadDashboard = useCallback(async () => {
-    try {
-      const d = await dashboard(day);
-      setData(d);
-      onDashboard(d);
-    } catch {
-      // the next pull-to-refresh or foreground reload catches up
-    }
-  }, [day, onDashboard]);
   const onMealsChanged = useCallback(async () => {
-    await loadMeals();
-    await reloadDashboard();
-  }, [loadMeals, reloadDashboard]);
+    // The bundle endpoint refreshes meals + totals in one request; Promise.all
+    // keeps this parallel if we ever split the two again.
+    await Promise.all([revalidate()]);
+  }, [revalidate]);
 
   // Starting or ending a phase can reset the calorie and protein targets.
-  const onPhaseChanged = reloadDashboard;
+  const onPhaseChanged = revalidate;
+
+  const onRemindersOptimistic = useCallback(
+    (next: RemindersData) => {
+      setReminders(next);
+      mutateCached<DashboardBundle>(cacheKeys.dashboard(day), (prev) => (prev ? { ...prev, reminders: next } : prev));
+    },
+    [day],
+  );
+
+  const onMealsOptimistic = useCallback(
+    (nextMeals: Meal[]) => {
+      setMeals(nextMeals);
+      const kcal = nextMeals.reduce((a, m) => a + m.items.reduce((b, i) => b + i.kcal, 0), 0);
+      const protein = nextMeals.reduce((a, m) => a + m.items.reduce((b, i) => b + i.proteinG, 0), 0);
+      const patch = (prev: DashboardBundle): DashboardBundle => ({
+        ...prev,
+        meals: nextMeals,
+        nutritionToday: { ...(prev.nutritionToday ?? {}), kcal, proteinG: protein },
+      });
+      setData((prev) => {
+        if (!prev) return prev;
+        const withNut = patch(prev as DashboardBundle);
+        return { ...prev, nutritionToday: withNut.nutritionToday };
+      });
+      mutateCached<DashboardBundle>(cacheKeys.dashboard(day), (prev) => (prev ? patch(prev) : prev));
+    },
+    [day],
+  );
+
+  const onWeightsOptimistic = useCallback(
+    (next: WeightReading[]) => {
+      setWeights(next);
+      mutateCached<DashboardBundle>(cacheKeys.dashboard(day), (prev) => (prev ? { ...prev, weights: next } : prev));
+    },
+    [day],
+  );
+
+  const onWorkoutsOptimistic = useCallback(
+    (next: Workout[]) => {
+      setWorkouts(next);
+      mutateCached<DashboardBundle>(cacheKeys.dashboard(day), (prev) => (prev ? { ...prev, workouts: next } : prev));
+    },
+    [day],
+  );
 
   const connectHealth = useCallback(async () => {
     const ok = await connectAppleHealth().catch(() => false);
@@ -299,30 +445,69 @@ export function Today({
       return;
     }
     setHealthConnected(true);
-    await load();
-  }, [load]);
-
-  useEffect(() => {
-    // Reflect the persisted connection immediately (before the first sync
-    // resolves) so the card doesn't flash the CONNECT button on relaunch.
-    isHealthConnected().then(setHealthConnected).catch(() => {});
-    load();
-  }, [load, refreshKey]);
+    try {
+      const synced = await syncAppleHealth({ weights: !workoutOnly });
+      if (synced) {
+        setHealthSync(synced);
+        if (synced.weights > 0 || synced.workouts > 0) await revalidate();
+      }
+    } catch {
+      // the next open retries
+    }
+  }, [workoutOnly, revalidate]);
 
   // Foregrounding refetches: the iMessage agent may have logged food while the
-  // app sat in the background, so the totals would otherwise be stale.
-  // (Switching screens already remounts this one, which reloads.)
+  // app sat in the background. 30s staleness guard so quick app switches don't
+  // fire a full refetch storm.
   useEffect(() => {
     const sub = AppState.addEventListener("change", (next) => {
-      if (next === "active") load();
+      if (next !== "active") return;
+      if (Date.now() - lastLoadedAtRef.current < 30_000) return;
+      lastLoadedAtRef.current = Date.now();
+      const seq = ++seqRef.current;
+      fetchDashboardFull(day)
+        .then((full) => {
+          if (seq !== seqRef.current) return;
+          applyBundle(full, seq);
+        })
+        .catch(() => {});
     });
     return () => sub.remove();
-  }, [load]);
+  }, [day, applyBundle]);
 
   const refresh = async () => {
     setRefreshing(true);
-    await load();
-    setRefreshing(false);
+    const seq = ++seqRef.current;
+    try {
+      const full = await fetchDashboardFull(day);
+      if (seq === seqRef.current) {
+        lastLoadedAtRef.current = Date.now();
+        applyBundle(full, seq);
+      }
+    } catch (e) {
+      if (seq === seqRef.current && e instanceof Error && e.message === "unauthorized") onAuthErrorRef.current(e);
+    } finally {
+      setRefreshing(false);
+    }
+    if (Platform.OS !== "web") {
+      syncAppleHealth({ weights: !workoutOnly })
+        .then((synced) => {
+          if (!synced) return;
+          setHealthConnected(true);
+          setHealthSync(synced);
+          if ((synced.weights > 0 || synced.workouts > 0) && seq === seqRef.current) {
+            fetchDashboardFull(day)
+              .then((full) => {
+                if (seq === seqRef.current) {
+                  lastLoadedAtRef.current = Date.now();
+                  applyBundle(full, seq);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   if (error) return <View style={s.center}><Text style={s.err}>{error}</Text></View>;
@@ -476,11 +661,11 @@ export function Today({
 
   // Right after the meals, as on the web Today (under the food log).
   const phaseCard = <PhaseCard phase={data.phase} onChange={onPhaseChanged} />;
-  const mealsCard = <MealsCard meals={meals} day={label} onChanged={onMealsChanged} />;
+  const mealsCard = <MealsCard meals={meals} day={label} onChanged={onMealsChanged} onOptimistic={onMealsOptimistic} />;
   // Under the phase card, as on the web Today.
-  const weighInsCard = weights && <WeighInsCard weights={weights} onSaved={loadWeights} />;
-  const workoutsCard = <WorkoutsCard workouts={workouts} day={label} onChanged={loadWorkouts} />;
-  const remindersCard = reminders && <RemindersCard data={reminders} onChanged={loadReminders} />;
+  const weighInsCard = weights && <WeighInsCard weights={weights} onOptimistic={onWeightsOptimistic} />;
+  const workoutsCard = <WorkoutsCard workouts={workouts} day={label} onOptimistic={onWorkoutsOptimistic} />;
+  const remindersCard = reminders && <RemindersCard data={reminders} onOptimistic={onRemindersOptimistic} />;
   // Apple Health is an iOS service; Android shows no card rather than naming another platform.
   const healthCard = Platform.OS !== "android" && (
     <AppleHealthCard connected={healthConnected} lastSync={healthSync} onConnect={connectHealth} workoutOnly={workoutOnly} />

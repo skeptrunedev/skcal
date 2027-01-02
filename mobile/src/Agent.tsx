@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   View, Text, TextInput, Pressable, FlatList, StyleSheet, Image, Animated, Easing,
   AccessibilityInfo, Platform, Modal, type TextStyle,
@@ -13,8 +13,11 @@ import { ArrowUpIcon, CameraIcon, CheckIcon, ImagePlusIcon, LoaderIcon, StopIcon
 
 // A thread message: persisted ones carry text/photo parts; a reply streamed
 // this session also keeps its tool calls in order (web: assistant-ui parts).
+// `id` is a stable local key so list rows don't re-key on index.
 type ThreadPart = ChatPart | AgentStreamPart;
-type ThreadMessage = { role: "user" | "assistant"; content: string | ThreadPart[] };
+type ThreadMessage = { id: string; role: "user" | "assistant"; content: string | ThreadPart[] };
+let msgSeq = 0;
+const newMsgId = () => `m${Date.now().toString(36)}-${++msgSeq}`;
 
 const partsOf = (m: ThreadMessage): ThreadPart[] =>
   typeof m.content === "string" ? (m.content ? [{ type: "text", text: m.content }] : []) : m.content;
@@ -46,6 +49,7 @@ function toHistory(messages: ThreadMessage[]): ChatMessage[] {
 // First-run setup: the agent interviews a new account, opening with this
 // question and its answers as chips (the worker's ONBOARDING_RULES expect it).
 const ONBOARDING_GREETING: ThreadMessage = {
+  id: "onboarding-greeting",
   role: "assistant",
   content: [
     { type: "text", text: "Hey, I'm your skcal coach. I'll set up your calories and plan in about a minute. What are you here for?" },
@@ -230,7 +234,7 @@ function Photo({ image }: { image: string }) {
 // User turns are a compact amber pill on the right (photos, then plain text);
 // assistant turns are plain full-width markdown with tool chips inline, no
 // bubble — the web thread's ChatGPT-style layout.
-function Message({ item, running }: { item: ThreadMessage; running: boolean }) {
+const Message = memo(function Message({ item, running }: { item: ThreadMessage; running: boolean }) {
   const s = useS();
   const md = useMd();
   const parts = partsOf(item);
@@ -255,18 +259,19 @@ function Message({ item, running }: { item: ThreadMessage; running: boolean }) {
         if (p.type === "image") return <Photo key={i} image={p.image} />;
         // Quick replies render above the composer (see openChoices).
         if (p.type === "choices" || !p.text) return null;
-        // assistant replies render markdown (bold, lists, links, code) so the
-        // raw ** and #'s from the model don't leak through
+        // While the reply is still streaming, skip parsing markdown on every
+        // delta; switch to <Markdown> once the turn is complete.
+        const streaming = running && i === parts.length - 1;
         return (
           <View key={i} style={afterTool && s.afterTool}>
-            <Markdown style={md}>{p.text}</Markdown>
+            {streaming ? <Text style={s.streamText}>{p.text}</Text> : <Markdown style={md}>{p.text}</Markdown>}
           </View>
         );
       })}
       {thinking && <Thinking afterTool={last?.type === "tool"} />}
     </View>
   );
-}
+});
 
 // Picker result → data URL the worker's vision path accepts directly.
 const toDataUrl = (a: ImagePickerAsset): string | null => {
@@ -299,8 +304,10 @@ export function Agent({
   onboarding?: boolean;
   onSkipOnboarding?: () => void;
 }) {
-  const [messages, setMessages] = useState<ThreadMessage[]>(
-    onboarding && !initialMessages.length ? [ONBOARDING_GREETING] : initialMessages,
+  const [messages, setMessages] = useState<ThreadMessage[]>(() =>
+    onboarding && !initialMessages.length
+      ? [ONBOARDING_GREETING]
+      : initialMessages.map((m) => ({ id: newMsgId(), role: m.role, content: m.content })),
   );
   const [input, setInput] = useState("");
   const [pending, setPending] = useState<string[]>([]); // data URLs awaiting send
@@ -341,8 +348,10 @@ export function Agent({
     const content: string | ChatPart[] = photos.length
       ? [...(text ? [{ type: "text" as const, text }] : []), ...photos.map((image) => ({ type: "image" as const, image }))]
       : text;
-    const next: ThreadMessage[] = [...messages, { role: "user", content }];
-    const reply = (parts: ThreadPart[]) => setMessages([...next, { role: "assistant", content: parts }]);
+    const next: ThreadMessage[] = [...messages, { id: newMsgId(), role: "user", content }];
+    const replyId = newMsgId();
+    const reply = (parts: ThreadPart[]) =>
+      setMessages([...next, { id: replyId, role: "assistant", content: parts }]);
     reply([]); // the live reply: Thinking until the first part arrives
     if (quick === undefined) {
       setInput("");
@@ -381,7 +390,7 @@ export function Agent({
         style={s.list}
         contentContainerStyle={s.listContent}
         data={messages}
-        keyExtractor={(_, i) => String(i)}
+        keyExtractor={(item) => item.id}
         renderItem={({ item, index }) => <Message item={item} running={busy && index === messages.length - 1} />}
         // Home state: greeting centered in the viewport, composer docked below.
         ListEmptyComponent={
@@ -527,6 +536,7 @@ const useS = makeStyles((C: Palette) =>
     paddingHorizontal: 13.6, paddingVertical: 7.2,
   },
   userText: { color: C.amberInk, fontSize: 15.2, lineHeight: 22.8 },
+  streamText: { color: C.fg, fontSize: 15.2, lineHeight: 22.8 },
   assistant: { alignSelf: "stretch", paddingHorizontal: 1.6, paddingTop: 1.6, paddingBottom: 6.4 },
   // whatever follows a tool chip gets the paragraph gap the text above it has
   afterTool: { marginTop: 8 },

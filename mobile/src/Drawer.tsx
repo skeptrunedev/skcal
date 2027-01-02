@@ -5,7 +5,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { makeStyles, useTheme, type ThemePref } from "./theme";
-import { Conversation, photoSource, type AppMode } from "./api";
+import { ConversationSummary, photoSource, type AppMode } from "./api";
 import {
   SunIcon, MessageSquareIcon, SquarePenIcon, SearchIcon, TrashIcon, DumbbellIcon, PlusIcon, PlugIcon, ChevronDownIcon,
   PanelLeftIcon, BrandMark,
@@ -88,12 +88,12 @@ export function Drawer({
   onAdd: (() => void) | null;
   onInstallMcp: () => void;
   account: AccountActions;
-  conversations: Conversation[];
+  conversations: ConversationSummary[];
   activeId: string | null;
   search: string;
   onSearch: (q: string) => void;
   onNewChat: () => void;
-  onOpenConversation: (c: Conversation) => void;
+  onOpenConversation: (c: ConversationSummary) => void;
   onDeleteConversation: (id: string) => void;
 }) {
   const s = useS();
@@ -129,7 +129,7 @@ export function Drawer({
 
   if (!shown) return null;
 
-  const confirmDelete = (conv: Conversation) =>
+  const confirmDelete = (conv: ConversationSummary) =>
     Alert.alert("Delete conversation?", conv.title, [
       { text: "Cancel", style: "cancel" },
       { text: "Delete", style: "destructive", onPress: () => onDeleteConversation(conv.id) },

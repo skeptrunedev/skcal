@@ -1,8 +1,12 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { lbToKg, inToCm, MEASUREMENT_SITES, SITE_LABELS } from "../shared/types";
-import { api } from "./api";
-import { MealAnalyzer } from "./MealAnalyzer";
+import type { DashboardData } from "../shared/types";
+import { api, todayLocal } from "./api";
+import type { WeightReading } from "./api";
+import { CACHE_KEYS, getCached, mutateCache, restoreCache } from "./cache";
 import { Select } from "./Select";
+
+const MealAnalyzer = lazy(() => import("./MealAnalyzer").then((m) => ({ default: m.MealAnalyzer })));
 
 type Tab = "weight" | "measure" | "nutrition";
 
@@ -10,13 +14,14 @@ export function AddSheet({
   onClose,
   onChange,
   defaultTab = "weight",
+  date,
 }: {
   onClose: () => void;
   onChange: () => void;
   defaultTab?: Tab;
+  date?: string;
 }) {
   const [tab, setTab] = useState<Tab>(defaultTab);
-  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   // weight
   const [lb, setLb] = useState("");
@@ -26,27 +31,73 @@ export function AddSheet({
   const [site, setSite] = useState<string>("shoulders");
   const [inches, setInches] = useState("");
 
-  async function save() {
+  function save() {
     setErr(null);
-    setBusy(true);
+    const day = date ?? todayLocal();
+    const dashKey = CACHE_KEYS.dashboard(day);
     try {
       if (tab === "weight") {
         const v = parseFloat(lb);
         if (!isFinite(v) || v < 30 || v > 700) throw new Error("Enter a weight between 30 and 700 lb");
         const bfv = bf ? parseFloat(bf) : null;
         if (bfv != null && (!isFinite(bfv) || bfv < 1 || bfv > 80)) throw new Error("Body fat % must be 1–80");
-        await api.addWeight(lbToKg(v), bfv, note.trim() || null);
+        const kg = lbToKg(v);
+        const noteText = note.trim() || null;
+        const ts = Date.now();
+        const weightsKey = CACHE_KEYS.weights;
+        const prevWeights = getCached<WeightReading[]>(weightsKey);
+        const prevDash = getCached<DashboardData>(dashKey);
+        // Optimistic: prepend the reading and refresh the dashboard hero now.
+        mutateCache<WeightReading[]>(weightsKey, (list = []) => [
+          { id: -ts, ts, weightKg: kg, bodyFatPct: bfv, note: noteText, source: "manual" },
+          ...list,
+        ]);
+        mutateCache<DashboardData>(dashKey, (prev) => {
+          if (!prev) return prev;
+          const w = prev.weight;
+          const trend = [...w.trend, { ts, kg }];
+          const cut = ts - 7 * 86_400_000;
+          const win = trend.filter((p) => p.ts >= cut);
+          const weeklyAvgKg = win.length ? win.reduce((s, p) => s + p.kg, 0) / win.length : w.weeklyAvgKg;
+          return { ...prev, weight: { ...w, latestKg: kg, bodyFatPct: bfv, note: noteText, trend, weeklyAvgKg } };
+        });
+        onClose();
+        api
+          .addWeight(kg, bfv, noteText)
+          .then(() => onChange())
+          .catch((e) => {
+            restoreCache(weightsKey, prevWeights);
+            restoreCache(dashKey, prevDash);
+            console.error(e);
+          });
       } else if (tab === "measure") {
         const v = parseFloat(inches);
         if (!isFinite(v) || v < 1 || v > 120) throw new Error("Enter a measurement between 1 and 120 in");
-        await api.addMeasurement(site, inToCm(v));
+        const valueCm = inToCm(v);
+        const ts = Date.now();
+        const prevDash = getCached<DashboardData>(dashKey);
+        mutateCache<DashboardData>(dashKey, (prev) => {
+          if (!prev) return prev;
+          const measurementsLatest = [...prev.measurementsLatest.filter((m) => m.site !== site), { site, valueCm, ts }];
+          const shoulders = measurementsLatest.find((m) => m.site === "shoulders")?.valueCm;
+          const waist = measurementsLatest.find((m) => m.site === "waist")?.valueCm;
+          return {
+            ...prev,
+            measurementsLatest,
+            shoulderToWaist: shoulders && waist ? shoulders / waist : null,
+          };
+        });
+        onClose();
+        api
+          .addMeasurement(site, valueCm)
+          .then(() => onChange())
+          .catch((e) => {
+            restoreCache(dashKey, prevDash);
+            console.error(e);
+          });
       }
-      onChange();
-      onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -96,22 +147,26 @@ export function AddSheet({
           </div>
         )}
 
-        {tab === "nutrition" && <MealAnalyzer onLogged={onChange} />}
+        {tab === "nutrition" && (
+          <Suspense fallback={<p className="meta">loading…</p>}>
+            <MealAnalyzer onLogged={onChange} />
+          </Suspense>
+        )}
 
         {tab !== "nutrition" && err && <p className="form-err">{err}</p>}
 
         <div className="sheet-actions">
           {tab === "nutrition" ? (
-            <button className="btn ghost" onClick={onClose} disabled={busy}>
+            <button className="btn ghost" onClick={onClose}>
               Done
             </button>
           ) : (
             <>
-              <button className="btn ghost" onClick={onClose} disabled={busy}>
+              <button className="btn ghost" onClick={onClose}>
                 Cancel
               </button>
-              <button className="btn" onClick={save} disabled={busy || (tab === "weight" ? !lb.trim() : !inches.trim())}>
-                {busy ? "Saving…" : "Save"}
+              <button className="btn" onClick={save} disabled={tab === "weight" ? !lb.trim() : !inches.trim()}>
+                Save
               </button>
             </>
           )}

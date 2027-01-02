@@ -28,27 +28,29 @@ export async function rawFetch(url: string, init?: RequestInit): Promise<Respons
   return r;
 }
 
-async function jget<T>(url: string): Promise<T> {
-  const r = await rawFetch(url);
+async function jget<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const r = await rawFetch(url, signal ? { signal } : undefined);
   if (!r.ok) throw new Error(`GET ${url} → ${r.status}`);
   return r.json() as Promise<T>;
 }
 
-async function jsend(url: string, method: string, body: unknown): Promise<void> {
+async function jsend(url: string, method: string, body: unknown, signal?: AbortSignal): Promise<void> {
   const r = await rawFetch(url, {
     method,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
   if (!r.ok) throw new Error(`${method} ${url} → ${r.status}`);
 }
 
 // JSON request that surfaces the server's { error } message on failure.
-async function jcall<T>(url: string, method: string, body?: unknown): Promise<T> {
+async function jcall<T>(url: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const r = await rawFetch(url, {
     method,
     headers: body !== undefined ? { "content-type": "application/json" } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const data = (await r.json().catch(() => ({}))) as T & { error?: string };
   if (!r.ok) throw new Error(data.error ?? `${method} ${url} → ${r.status}`);
@@ -97,9 +99,15 @@ export type CoachMessage = { role: "user" | "assistant"; content: string | Coach
 export type CoachConversation = {
   id: string;
   title: string;
-  createdAt: number;
+  createdAt?: number;
   updatedAt: number;
   messages: CoachMessage[];
+};
+export type CoachConversationSummary = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messageCount: number;
 };
 export type WeightReading = { id: number; ts: number; weightKg: number; bodyFatPct: number | null; note: string | null; source: string };
 export type Workout = {
@@ -125,14 +133,45 @@ export type Billing = {
 };
 export type Channel = { id: string; kind: "phone" | "telegram"; value: string; verified: boolean; createdAt: number };
 
+// Today's dashboard payload plus the day's meals, workouts, reminders and
+// weigh-ins in one request (`?include=...`). The extra sections are optional
+// so a worker that predates `?include` still renders (each card falls back to
+// its own request).
+export type DashboardBundle = DashboardData & {
+  meals?: Meal[];
+  workouts?: Workout[];
+  reminders?: { reminders: Reminder[]; phoneLinked: boolean };
+  weights?: WeightReading[];
+};
+
+export type TrainingBootstrap = {
+  mesocycles: MesoSummary[];
+  active: MesoSummary | null;
+  current: TrainingSession | null;
+  library: TrainingLibrary;
+};
+
+type TrainingBootstrapRaw = {
+  mesocycles: MesoSummary[];
+  active: MesoSummary | null;
+  current: TrainingSession | { active: false } | { active: true; session: TrainingSession } | null;
+  library: TrainingLibrary;
+};
+
 export const api = {
-  dashboard: (date: string) => jget<DashboardData>(`/api/dashboard?date=${date}&tz=${new Date().getTimezoneOffset()}`),
+  dashboard: (date: string, signal?: AbortSignal) =>
+    jget<DashboardData>(`/api/dashboard?date=${date}&tz=${new Date().getTimezoneOffset()}`, signal),
+  dashboardBundle: (date: string, signal?: AbortSignal) =>
+    jget<DashboardBundle>(
+      `/api/dashboard?date=${date}&tz=${new Date().getTimezoneOffset()}&include=meals,workouts,reminders,weights`,
+      signal,
+    ),
   whoami: () => jget<{ email: string }>(`/api/whoami`),
   targets: () => jget<Targets>(`/api/targets`),
   addWeight: (weightKg: number, bodyFatPct?: number | null, note?: string | null) =>
     jsend(`/api/weight`, "POST", { weightKg, bodyFatPct, note }),
-  weightList: () => jget<WeightReading[]>(`/api/weight`),
-  listReminders: () => jget<{ reminders: Reminder[]; phoneLinked: boolean }>(`/api/reminders`),
+  weightList: (signal?: AbortSignal) => jget<WeightReading[]>(`/api/weight`, signal),
+  listReminders: (signal?: AbortSignal) => jget<{ reminders: Reminder[]; phoneLinked: boolean }>(`/api/reminders`, signal),
   deleteReminder: (id: string) => jsend(`/api/reminders/${id}`, "DELETE", {}),
   setReminderEnabled: (id: string, enabled: boolean) => jsend(`/api/reminders/${id}`, "PATCH", { enabled }),
   setWeightNote: (id: number, note: string | null) => jsend(`/api/weight/${id}`, "PATCH", { note }),
@@ -185,10 +224,28 @@ export const api = {
     return r;
   },
   // ---- Coach conversation history ----
-  listConversations: () => jget<CoachConversation[]>(`/api/agent/conversations`),
+  listConversations: (signal?: AbortSignal) => jget<CoachConversation[]>(`/api/agent/conversations`, signal),
+  listConversationSummaries: async (signal?: AbortSignal): Promise<CoachConversationSummary[]> => {
+    const r = await jget<{ conversations?: CoachConversationSummary[] } | CoachConversation[]>(
+      `/api/agent/conversations?summary=1`,
+      signal,
+    );
+    if (Array.isArray(r)) {
+      return r.map((c) => ({ id: c.id, title: c.title, updatedAt: c.updatedAt, messageCount: c.messages?.length ?? 0 }));
+    }
+    return r.conversations ?? [];
+  },
+  getConversation: async (id: string, signal?: AbortSignal): Promise<CoachConversation> => {
+    const r = await jget<{ conversation?: CoachConversation } | CoachConversation>(
+      `/api/agent/conversations/${encodeURIComponent(id)}`,
+      signal,
+    );
+    return "conversation" in r && r.conversation ? r.conversation : (r as CoachConversation);
+  },
   deleteConversation: (id: string) => jsend(`/api/agent/conversations/${id}`, "DELETE", undefined),
-  meals: (date: string) => jget<Meal[]>(`/api/nutrition/meals?date=${date}`),
-  workouts: (date: string) => jget<Workout[]>(`/api/workouts?date=${date}&tz=${new Date().getTimezoneOffset()}`),
+  meals: (date: string, signal?: AbortSignal) => jget<Meal[]>(`/api/nutrition/meals?date=${date}`, signal),
+  workouts: (date: string, signal?: AbortSignal) =>
+    jget<Workout[]>(`/api/workouts?date=${date}&tz=${new Date().getTimezoneOffset()}`, signal),
   deleteWorkout: (id: string) => jsend(`/api/workouts/${id}`, "DELETE", undefined),
   deleteMeal: (id: string) => jsend(`/api/nutrition/meals/${id}`, "DELETE", undefined),
   deleteItem: (id: number) => jsend(`/api/nutrition/items/${id}`, "DELETE", undefined),
@@ -232,16 +289,31 @@ export const api = {
   updatePhase: (id: string, date: string, input: PhaseInput) => jcall<{ ok: true; phase: Phase }>(`/api/phases/${id}?date=${date}`, "PATCH", input),
   endPhase: (id: string, date: string) => jcall<{ ok: true }>(`/api/phases/${id}/end?date=${date}`, "POST"),
   // ---- training ----
-  trainingLibrary: () => jget<TrainingLibrary>(`/api/training/library`),
-  mesocycles: () => jget<{ mesocycles: MesoSummary[]; active: MesoSummary | null }>(`/api/training/mesocycles`),
-  mesocycle: (id: string) => jget<MesoDetail>(`/api/training/mesocycles/${id}`),
+  trainingLibrary: (signal?: AbortSignal) => jget<TrainingLibrary>(`/api/training/library`, signal),
+  trainingBootstrap: async (signal?: AbortSignal): Promise<TrainingBootstrap> => {
+    const r = await jget<TrainingBootstrapRaw>(`/api/training/bootstrap`, signal);
+    const raw = r.current;
+    const current =
+      raw && typeof raw === "object" && "active" in raw ? (raw.active ? raw.session : null) : (raw ?? null);
+    return {
+      mesocycles: r.mesocycles ?? [],
+      active: r.active ?? null,
+      current,
+      library: r.library,
+    };
+  },
+  mesocycles: (signal?: AbortSignal) =>
+    jget<{ mesocycles: MesoSummary[]; active: MesoSummary | null }>(`/api/training/mesocycles`, signal),
+  mesocycle: (id: string, signal?: AbortSignal) => jget<MesoDetail>(`/api/training/mesocycles/${id}`, signal),
   createMesocycle: (date: string, input: { name?: string; weeks: number; template?: string; days?: MesoPlanDay[]; notes?: string }) =>
     jcall<{ ok: true; mesocycle: MesoDetail }>(`/api/training/mesocycles?date=${date}`, "POST", input),
   updateMesocycle: (id: string, input: { name?: string; notes?: string | null; status?: "completed" | "abandoned" }) =>
     jcall<{ ok: true; mesocycle: MesoDetail }>(`/api/training/mesocycles/${id}`, "PATCH", input),
   deleteMesocycle: (id: string) => jcall<{ ok: true }>(`/api/training/mesocycles/${id}`, "DELETE"),
-  currentSession: () => jget<{ active: false } | { active: true; session: TrainingSession }>(`/api/training/current`),
-  session: (mesoId: string, week: number, day: number) => jget<TrainingSession>(`/api/training/mesocycles/${mesoId}/sessions/${week}/${day}`),
+  currentSession: (signal?: AbortSignal) =>
+    jget<{ active: false } | { active: true; session: TrainingSession }>(`/api/training/current`, signal),
+  session: (mesoId: string, week: number, day: number, signal?: AbortSignal) =>
+    jget<TrainingSession>(`/api/training/mesocycles/${mesoId}/sessions/${week}/${day}`, signal),
   completeSession: (mesoId: string, week: number, day: number) =>
     jcall<{ ok: true; next: { week: number; day: number; label: string | null } | null; mesoCompleted: boolean }>(
       `/api/training/mesocycles/${mesoId}/sessions/${week}/${day}/complete`,

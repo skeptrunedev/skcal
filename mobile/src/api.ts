@@ -27,13 +27,29 @@ const CLIENT_HEADERS: Record<string, string> =
 // Kept warm by getToken/setToken so synchronous callers (e.g. <Image> auth
 // headers) can read it without an async hop — App always getToken()s on boot.
 let cachedToken: string | null = null;
+// Fast path: once the token has been read (or written) we never hit SecureStore
+// again for reads, so req() doesn't pay a keystore round trip per request.
+let tokenLoaded = false;
+let tokenLoad: Promise<string | null> | null = null;
 
 export async function getToken(): Promise<string | null> {
-  cachedToken = WEB ? globalThis.localStorage?.getItem(TOKEN_KEY) ?? null : await SecureStore.getItemAsync(TOKEN_KEY);
-  return cachedToken;
+  if (tokenLoaded) return cachedToken;
+  if (!tokenLoad) {
+    tokenLoad = (async () => {
+      try {
+        cachedToken = WEB ? globalThis.localStorage?.getItem(TOKEN_KEY) ?? null : await SecureStore.getItemAsync(TOKEN_KEY);
+        tokenLoaded = true;
+        return cachedToken;
+      } finally {
+        tokenLoad = null;
+      }
+    })();
+  }
+  return tokenLoad;
 }
 export async function setToken(t: string | null): Promise<void> {
   cachedToken = t;
+  tokenLoaded = true;
   if (WEB) {
     if (t) globalThis.localStorage?.setItem(TOKEN_KEY, t);
     else globalThis.localStorage?.removeItem(TOKEN_KEY);
@@ -124,6 +140,22 @@ export async function dashboard(day: string = todayLocal()): Promise<Dashboard> 
   if (r.status === 401) throw new Error("unauthorized");
   if (!r.ok) throw new Error(`dashboard → ${r.status}`);
   return r.json() as Promise<Dashboard>;
+}
+
+/** Today's dashboard plus the day's side data in one request. */
+export type DashboardBundle = Dashboard & {
+  meals?: Meal[];
+  workouts?: Workout[];
+  reminders?: { reminders: Reminder[]; phoneLinked: boolean };
+  weights?: WeightReading[];
+};
+
+export async function dashboardBundle(day: string = todayLocal()): Promise<DashboardBundle> {
+  const tz = new Date().getTimezoneOffset();
+  const r = await req(`/api/dashboard?date=${day}&tz=${tz}&include=meals,workouts,reminders,weights`);
+  if (r.status === 401) throw new Error("unauthorized");
+  if (!r.ok) throw new Error(`dashboard → ${r.status}`);
+  return r.json() as Promise<DashboardBundle>;
 }
 
 // Message shapes shared with the web client (src/client/api.ts): content is a
@@ -234,7 +266,34 @@ export async function agentStream(
   const decoder = new TextDecoder();
   let buf = "";
   let cur: { type: "text"; text: string } | null = null;
-  const emit = () => onParts(parts.map((p) => ({ ...p })));
+  // Batch streamed deltas (~60ms) so a fast token stream doesn't clone the
+  // parts array and re-render the thread on every single token.
+  const EMIT_MS = 60;
+  let emitTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastEmit = 0;
+  const send = () => {
+    emitTimer = null;
+    lastEmit = Date.now();
+    onParts(parts.map((p) => ({ ...p })));
+  };
+  const emit = () => {
+    if (emitTimer != null) return;
+    const wait = Math.max(0, EMIT_MS - (Date.now() - lastEmit));
+    if (wait === 0) send();
+    else emitTimer = setTimeout(send, wait);
+  };
+  const cancelEmit = () => {
+    if (emitTimer != null) {
+      clearTimeout(emitTimer);
+      emitTimer = null;
+    }
+  };
+  const flush = () => {
+    if (emitTimer != null) {
+      cancelEmit();
+      send();
+    }
+  };
   const handle = (line: string) => {
     const s = line.trim();
     if (!s) return;
@@ -299,12 +358,14 @@ export async function agentStream(
     }
   } catch {
     reader.cancel().catch(() => {});
+    cancelEmit();
     if (signal?.aborted) return result();
     parts.push({ type: "text", text: REPLY_FAILED });
-    emit();
+    onParts(parts.map((p) => ({ ...p })));
     return result();
   }
   if (buf.trim()) handle(buf);
+  flush();
   return result();
 }
 
@@ -351,6 +412,26 @@ export async function listConversations(): Promise<Conversation[]> {
   const r = await req(`/api/agent/conversations`);
   if (!r.ok) throw new Error(`conversations → ${r.status}`);
   return r.json() as Promise<Conversation[]>;
+}
+
+export type ConversationSummary = { id: string; title: string; updatedAt: number; messageCount: number };
+export type ConversationDetail = { id: string; title: string; updatedAt: number; messages: ChatMessage[] };
+
+/** Drawer history: titles + timestamps without every message body. */
+export async function listConversationSummaries(): Promise<ConversationSummary[]> {
+  const r = await req(`/api/agent/conversations?summary=1`);
+  if (!r.ok) throw new Error(`conversations → ${r.status}`);
+  const b = (await r.json()) as { conversations?: ConversationSummary[] } | ConversationSummary[];
+  return Array.isArray(b) ? b : b.conversations ?? [];
+}
+
+/** One saved conversation with its messages, fetched lazily on open. */
+export async function getConversation(id: string): Promise<ConversationDetail> {
+  const r = await req(`/api/agent/conversations/${id}`);
+  if (!r.ok) throw new Error(`conversation → ${r.status}`);
+  const b = (await r.json()) as { conversation?: ConversationDetail } | ConversationDetail;
+  if ("conversation" in b && b.conversation) return b.conversation;
+  return b as ConversationDetail;
 }
 
 export async function createConversation(title: string, messages: ChatMessage[]): Promise<{ id: string }> {
@@ -713,6 +794,26 @@ export type TrainingSession = {
 export type MesoPlanDay = { label?: string; slots: { muscle: string; exerciseId?: string }[] };
 
 export const trainingLibrary = () => call<TrainingLibrary>(`/api/training/library`);
+export type TrainingBootstrap = {
+  mesocycles: MesoSummary[];
+  active: MesoSummary | null;
+  current: TrainingSession | null;
+  library: TrainingLibrary;
+};
+type TrainingBootstrapRaw = {
+  mesocycles: MesoSummary[];
+  active: MesoSummary | null;
+  current: TrainingSession | { active: false } | { active: true; session: TrainingSession } | null;
+  library: TrainingLibrary;
+};
+/** Boot payload for Train: mesocycles, active/current session, and library in one call. */
+export async function trainingBootstrap(): Promise<TrainingBootstrap> {
+  const r = await call<TrainingBootstrapRaw>(`/api/training/bootstrap`);
+  const raw = r.current;
+  const current =
+    raw && typeof raw === "object" && "active" in raw ? (raw.active ? raw.session : null) : (raw ?? null);
+  return { mesocycles: r.mesocycles ?? [], active: r.active ?? null, current, library: r.library };
+}
 export const mesocycles = () => call<{ mesocycles: MesoSummary[]; active: MesoSummary | null }>(`/api/training/mesocycles`);
 export const mesocycle = (id: string) => call<MesoDetail>(`/api/training/mesocycles/${id}`);
 export const createMesocycle = (date: string, input: { name?: string; weeks: number; template?: string; days?: MesoPlanDay[]; notes?: string }) =>

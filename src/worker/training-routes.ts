@@ -861,14 +861,41 @@ app.delete("/api/phases/:id", async (c) => {
  *               $ref: '#/components/schemas/TrainingLibrary'
  */
 app.get("/api/training/library", async (c) =>
-  c.json({
-    muscles: MUSCLES,
-    equipment: EQUIPMENT,
-    templates: TEMPLATES,
-    feedbackScales: FEEDBACK_SCALES,
-    exercises: await listExercisesForUser(c, c.get("email"), c.req.query("muscle") || undefined),
-  }),
+  c.json(
+    {
+      muscles: MUSCLES,
+      equipment: EQUIPMENT,
+      templates: TEMPLATES,
+      feedbackScales: FEEDBACK_SCALES,
+      exercises: await listExercisesForUser(c, c.get("email"), c.req.query("muscle") || undefined),
+    },
+    200,
+    { "cache-control": "private, max-age=60, stale-while-revalidate=300" },
+  ),
 );
+
+// One-request snapshot of everything the training screen needs: the user's
+// mesocycles, the active one, the next due session, and the exercise library.
+app.get("/api/training/bootstrap", async (c) => {
+  const email = c.get("email");
+  const [mesoList, current, exercises] = await Promise.all([
+    listMesocyclesForUser(c, email),
+    currentSessionForUser(c, email),
+    listExercisesForUser(c, email, c.req.query("muscle") || undefined),
+  ]);
+  return c.json({
+    mesocycles: mesoList.mesocycles,
+    active: mesoList.active,
+    current,
+    library: {
+      muscles: MUSCLES,
+      equipment: EQUIPMENT,
+      templates: TEMPLATES,
+      feedbackScales: FEEDBACK_SCALES,
+      exercises,
+    },
+  });
+});
 
 /**
  * @openapi

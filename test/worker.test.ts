@@ -473,3 +473,76 @@ describe("skcal_delete_weigh_in", () => {
     expect(await weighIns(OWNER)).toHaveLength(0);
   });
 });
+
+describe("performance fast paths", () => {
+  it("GET /api/dashboard?include=meals,workouts,reminders,weights returns bundled today payload", async () => {
+    const email = "perf-bundle@example.com";
+    await jsonPost(email, "/api/weight", { weightKg: 81.2, note: "morning" });
+    const res = await asUser(email, "/api/dashboard?include=meals,workouts,reminders,weights");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      weight: { latestKg: number | null };
+      meals: unknown[];
+      workouts: unknown[];
+      reminders: { reminders: unknown[]; phoneLinked: boolean };
+      weights: Array<{ weightKg: number }>;
+    };
+    expect(body.weight.latestKg).toBe(81.2);
+    expect(Array.isArray(body.meals)).toBe(true);
+    expect(Array.isArray(body.workouts)).toBe(true);
+    expect(Array.isArray(body.reminders.reminders)).toBe(true);
+    expect(typeof body.reminders.phoneLinked).toBe("boolean");
+    expect(body.weights[0]?.weightKg).toBe(81.2);
+  });
+
+  it("GET /api/training/bootstrap returns mesocycles, current, and library in one call", async () => {
+    const email = "perf-train@example.com";
+    const res = await asUser(email, "/api/training/bootstrap");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      mesocycles: unknown[];
+      active: unknown;
+      current: unknown;
+      library: { muscles: unknown[]; exercises: unknown[]; templates: unknown[] };
+    };
+    expect(Array.isArray(body.mesocycles)).toBe(true);
+    expect(body.active).toBeNull();
+    expect(Array.isArray(body.library.exercises)).toBe(true);
+    expect(body.library.exercises.length).toBeGreaterThan(0);
+  });
+
+  it("GET /api/agent/conversations?summary=1 and GET /api/agent/conversations/:id enforce ownership", async () => {
+    const email = "perf-conv@example.com";
+    const db = await (await getMiniflare()).getD1Database("DB");
+    const now = Date.now();
+    await db
+      .prepare("INSERT INTO coach_conversations (id, user_email, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)")
+      .bind("conv-perf-1", email, "Cut plan", now)
+      .run();
+    await db
+      .prepare("INSERT INTO coach_messages (conversation_id, role, content, created_at) VALUES (?1, 'user', ?2, ?3)")
+      .bind("conv-perf-1", JSON.stringify([{ type: "text", text: "hi" }]), now)
+      .run();
+
+    const sumRes = await asUser(email, "/api/agent/conversations?summary=1");
+    expect(sumRes.status).toBe(200);
+    const sumBody = (await sumRes.json()) as {
+      conversations: Array<{ id: string; title: string; messageCount: number; messages?: unknown }>;
+    };
+    expect(sumBody.conversations).toHaveLength(1);
+    expect(sumBody.conversations[0].id).toBe("conv-perf-1");
+    expect(sumBody.conversations[0].messageCount).toBe(1);
+    expect(sumBody.conversations[0].messages).toBeUndefined();
+
+    const detailRes = await asUser(email, "/api/agent/conversations/conv-perf-1");
+    expect(detailRes.status).toBe(200);
+    const detailBody = (await detailRes.json()) as {
+      conversation: { id: string; messages: Array<{ role: string }> };
+    };
+    expect(detailBody.conversation.id).toBe("conv-perf-1");
+    expect(detailBody.conversation.messages).toHaveLength(1);
+
+    const otherRes = await asUser("stranger@example.com", "/api/agent/conversations/conv-perf-1");
+    expect(otherRes.status).toBe(404);
+  });
+});

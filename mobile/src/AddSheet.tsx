@@ -1,12 +1,44 @@
 import { useState } from "react";
-import { View, Text, TextInput, Pressable, Image, StyleSheet, Platform } from "react-native";
+import { View, Text, TextInput, Pressable, Image, StyleSheet, Platform, Alert } from "react-native";
 import type { ImagePickerAsset } from "expo-image-picker";
 import { makeStyles, useTheme } from "./theme";
-import { logWeight, addMeasurement, analyzeMeal, describeMeal, lbToKg, inToCm, todayLocal, type MealAnalysis } from "./api";
+import {
+  dashboardBundle, logWeight, addMeasurement, analyzeMeal, describeMeal, lbToKg, inToCm, todayLocal,
+  type DashboardBundle, type MealAnalysis,
+} from "./api";
+import { getCached, setCached, mutateCached, cacheKeys } from "./cache";
 import { Sheet, Field } from "./Sheet";
 import { Select } from "./Select";
 import { MEASUREMENT_SITES, siteLabel } from "./sites";
 import { pickFromCamera, pickFromLibrary, toUpload } from "./image";
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+// Re-read the dashboard after an optimistic add and merge the day's side data
+// the worker didn't return (older workers) before updating the shared cache.
+async function refreshDashboardCache(day: string, fallback: DashboardBundle | undefined) {
+  const key = cacheKeys.dashboard(day);
+  try {
+    const fresh = await dashboardBundle(day);
+    const latest = getCached<DashboardBundle>(key) ?? fallback;
+    const merged: DashboardBundle = {
+      ...fresh,
+      meals: fresh.meals ?? latest?.meals,
+      weights: fresh.weights ?? latest?.weights,
+      workouts: fresh.workouts ?? latest?.workouts,
+      reminders: fresh.reminders ?? latest?.reminders,
+    };
+    setCached(key, merged);
+  } catch {
+    // the optimistic state stays until the next pull-to-refresh
+  }
+}
+
+function restoreDashboardCache(day: string, prev: DashboardBundle | undefined) {
+  const key = cacheKeys.dashboard(day);
+  if (prev) setCached(key, prev);
+  else mutateCached<DashboardBundle>(key, () => undefined);
+}
 
 export type AddTab = "weight" | "measure" | "nutrition";
 const TABS: AddTab[] = ["weight", "measure", "nutrition"];
@@ -28,7 +60,6 @@ export function AddSheet({
 }) {
   const s = useS();
   const [tab, setTab] = useState<AddTab>(defaultTab);
-  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   // weight
   const [lb, setLb] = useState("");
@@ -38,28 +69,82 @@ export function AddSheet({
   const [site, setSite] = useState<string>("shoulders");
   const [inches, setInches] = useState("");
 
-  // Same bounds as the web AddSheet.
+  // Same bounds as the web AddSheet. Weight & measure close immediately and
+  // patch the cached dashboard optimistically, then reconcile with the server.
   const save = async () => {
     setErr(null);
-    setBusy(true);
     try {
       if (tab === "weight") {
         const v = parseFloat(lb);
         if (!isFinite(v) || v < 30 || v > 700) throw new Error("Enter a weight between 30 and 700 lb");
         const bfv = bf.trim() ? parseFloat(bf) : null;
         if (bfv != null && (!isFinite(bfv) || bfv < 1 || bfv > 80)) throw new Error("Body fat % must be 1–80");
-        await logWeight(lbToKg(v), note.trim() || null, bfv);
-      } else if (tab === "measure") {
+        const day = todayLocal();
+        const key = cacheKeys.dashboard(day);
+        const kg = lbToKg(v);
+        const noteText = note.trim() || null;
+        const ts = Date.now();
+        const prev = getCached<DashboardBundle>(key);
+        onClose();
+        mutateCached<DashboardBundle>(key, (cur) => {
+          const base = cur ?? prev;
+          if (!base) return cur;
+          return {
+            ...base,
+            weight: {
+              ...base.weight,
+              latestKg: kg,
+              bodyFatPct: bfv ?? base.weight.bodyFatPct,
+              note: noteText,
+              trend: [...base.weight.trend, { ts, kg }],
+            },
+            weights: [
+              { id: -ts, ts, weightKg: kg, bodyFatPct: bfv, note: noteText, source: "manual" },
+              ...(base.weights ?? []),
+            ],
+          };
+        });
+        logWeight(kg, noteText, bfv)
+          .then(() => refreshDashboardCache(day, prev))
+          .catch((e) => {
+            restoreDashboardCache(day, prev);
+            Alert.alert("Couldn’t log the weigh-in", errText(e));
+          });
+        return;
+      }
+      if (tab === "measure") {
         const v = parseFloat(inches);
         if (!isFinite(v) || v < 1 || v > 120) throw new Error("Enter a measurement between 1 and 120 in");
-        await addMeasurement(site, inToCm(v));
+        const day = todayLocal();
+        const key = cacheKeys.dashboard(day);
+        const cm = inToCm(v);
+        const ts = Date.now();
+        const prev = getCached<DashboardBundle>(key);
+        onClose();
+        mutateCached<DashboardBundle>(key, (cur) => {
+          const base = cur ?? prev;
+          if (!base) return cur;
+          return {
+            ...base,
+            measurementsLatest: [
+              { site, valueCm: cm, ts },
+              ...base.measurementsLatest.filter((m) => m.site !== site),
+            ],
+          };
+        });
+        addMeasurement(site, cm)
+          .then(() => refreshDashboardCache(day, prev))
+          .catch((e) => {
+            restoreDashboardCache(day, prev);
+            Alert.alert("Couldn’t add the measurement", errText(e));
+          });
+        return;
       }
+      // Nutrition: the analyzer logs on its own; tell the shell to refresh.
       onChange();
       onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -69,7 +154,7 @@ export function AddSheet({
       onClose={onClose}
       onSave={tab === "nutrition" ? undefined : save}
       saveDisabled={tab === "weight" ? !lb.trim() : tab === "measure" ? !inches.trim() : false}
-      saving={busy}
+      saving={false}
       error={tab === "nutrition" ? null : err}
       cancelLabel={tab === "nutrition" ? "Done" : "Cancel"}
     >

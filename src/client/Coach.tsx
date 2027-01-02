@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ChangeEvent, type RefObject } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ChangeEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   AssistantRuntimeProvider,
@@ -19,97 +19,7 @@ import {
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { ArrowUp, Square, Camera, Check, ImagePlus, Loader2, X } from "lucide-react";
 import { api, todayLocal } from "./api";
-import type { CoachMessage, CoachConversation } from "./api";
-
-// ---- Shared conversation history (lives at the app level so the global nav
-// drawer and the coach view both read/drive the same state) -----------------
-export type CoachSession = { key: string; convId: string | null; messages: CoachMessage[] };
-
-export function useCoachHistory() {
-  const [conversations, setConversations] = useState<CoachConversation[]>([]);
-  // True once the first listConversations attempt settles — deep links wait on
-  // this before deciding whether the URL's conversation id exists.
-  const [loaded, setLoaded] = useState(false);
-  const [search, setSearch] = useState("");
-  const nonceRef = useRef(0);
-  const [session, setSession] = useState<CoachSession>({ key: "new-0", convId: null, messages: [] });
-
-  const load = useCallback(async () => {
-    try {
-      setConversations(await api.listConversations());
-    } catch {
-      /* history is best-effort */
-    } finally {
-      setLoaded(true);
-    }
-  }, []);
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  const newChat = useCallback(() => {
-    nonceRef.current += 1;
-    setSession({ key: `new-${nonceRef.current}`, convId: null, messages: [] });
-  }, []);
-  const openConversation = useCallback((conv: CoachConversation) => {
-    setSession({ key: conv.id, convId: conv.id, messages: conv.messages });
-  }, []);
-  // Open a conversation by id (URL deep links / Back-Forward). Looks in the
-  // full (unfiltered) list; false when the id is unknown so the caller can
-  // fall back to a fresh chat.
-  const openById = useCallback(
-    (id: string) => {
-      const conv = conversations.find((x) => x.id === id);
-      if (conv) openConversation(conv);
-      return conv !== undefined;
-    },
-    [conversations, openConversation],
-  );
-  const onPersisted = useCallback(
-    (id: string) => {
-      setSession((s) => (s.convId ? s : { ...s, convId: id }));
-      load();
-    },
-    [load],
-  );
-  const removeConversation = useCallback(
-    async (id: string) => {
-      try {
-        await api.deleteConversation(id);
-      } catch {
-        /* ignore */
-      }
-      if (session.convId === id) newChat();
-      else load();
-    },
-    [session.convId, newChat, load],
-  );
-
-  const q = search.trim().toLowerCase();
-  const filtered = q
-    ? conversations.filter(
-        (c) =>
-          c.title.toLowerCase().includes(q) ||
-          c.messages.some((m) => typeof m.content === "string" && m.content.toLowerCase().includes(q)),
-      )
-    : conversations;
-
-  return {
-    conversations: filtered,
-    activeId: session.convId,
-    loaded,
-    session,
-    search,
-    setSearch,
-    hasQuery: !!q,
-    newChat,
-    openConversation,
-    openById,
-    onPersisted,
-    removeConversation,
-  };
-}
-export type CoachHistory = ReturnType<typeof useCoachHistory>;
+import type { CoachMessage } from "./api";
 
 const MarkdownText = () => <MarkdownTextPrimitive className="coach-md" />;
 
@@ -332,7 +242,11 @@ function AttachButton() {
 
   const onPicked = async (e: ChangeEvent<HTMLInputElement>) => {
     const input = e.target;
-    for (const file of Array.from(input.files ?? [])) await composer.addAttachment(await downscalePhoto(file));
+    const files = Array.from(input.files ?? []);
+    // Downscale all picked photos in parallel, then hand them to the composer
+    // in selection order.
+    const scaled = await Promise.all(files.map((file) => downscalePhoto(file)));
+    for (const file of scaled) await composer.addAttachment(file);
     input.value = ""; // so re-picking the same file fires change again
   };
 
@@ -414,7 +328,7 @@ export function CoachThread({
 }: {
   initialMessages: CoachMessage[];
   initialConversationId: string | null;
-  onPersisted: (id: string) => void;
+  onPersisted: (id: string, firstUserText?: string) => void;
   workoutOnly: boolean;
   /** A new account: open on the setup interview instead of an empty chat. */
   onboarding?: boolean;
@@ -455,6 +369,12 @@ export function CoachThread({
             };
           })
           .filter((m) => (typeof m.content === "string" ? m.content.trim().length > 0 : m.content.length > 0));
+        const firstUser = history.find((m) => m.role === "user");
+        let firstUserText = "";
+        if (firstUser && typeof firstUser.content === "string") firstUserText = firstUser.content;
+        else if (firstUser && Array.isArray(firstUser.content)) {
+          firstUserText = firstUser.content.find((p): p is { type: "text"; text: string } => p.type === "text")?.text ?? "";
+        }
 
         // The worker caps history at 20 messages; send the newest window,
         // opened on a user message, so long conversations keep working.
@@ -556,8 +476,8 @@ export function CoachThread({
           }
         } finally {
           reader.cancel().catch(() => {});
-          // The server has saved the turn (a stopped one too): refresh history.
-          if (convIdRef.current) onPersistedRef.current(convIdRef.current);
+          // The server has saved the turn (a stopped one too): patch history.
+          if (convIdRef.current) onPersistedRef.current(convIdRef.current, firstUserText || undefined);
         }
         if (buf.trim()) handle(buf);
         yield snapshot();

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { kgToLb, cmToIn, SITE_LABELS, MEASUREMENT_SITES } from "../shared/types";
 import type { DashboardData, Phase } from "../shared/types";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -37,20 +38,20 @@ export function Dashboard({
   data,
   date,
   onDateChange,
-  refreshKey,
   onChange,
   workoutOnly,
 }: {
   data: DashboardData;
   date: string;
   onDateChange: (d: string) => void;
-  refreshKey: number;
   onChange: () => void;
   // Workout-only mode: the day's workouts and reminders, nothing about
   // calories, food, body weight, measurements, or goal phases.
   workoutOnly: boolean;
 }) {
   const isToday = date === todayLocal();
+  const chartPoints = useMemo(() => data.weight.trend.map((p) => kgToLb(p.kg)), [data.weight.trend]);
+  const chartTimestamps = useMemo(() => data.weight.trend.map((p) => p.ts), [data.weight.trend]);
   // Whole-day navigation: everything above it reflects this day.
   const dayStrip = (
     <div className="day-strip">
@@ -68,7 +69,7 @@ export function Dashboard({
     return (
       <>
         <div className="grid">
-          <WorkoutLog date={date} refreshKey={refreshKey} />
+          <WorkoutLog date={date} />
           <Reminders />
         </div>
         {dayStrip}
@@ -145,7 +146,7 @@ export function Dashboard({
             {latestLb != null ? f1(latestLb) : "—"}
             <span className="unit"> lb</span>
           </p>
-          <AreaChart points={weight.trend.map((p) => kgToLb(p.kg))} timestamps={weight.trend.map((p) => p.ts)} />
+          <AreaChart points={chartPoints} timestamps={chartTimestamps} />
           {progressPct != null && (
             <>
               <div className="rangebar">
@@ -208,10 +209,10 @@ export function Dashboard({
             )}
           </section>
 
-          <FoodLog date={date} refreshKey={refreshKey} onChange={onChange} />
+          <FoodLog date={date} onChange={onChange} />
         </div>
 
-        <PhaseCard phase={data.phase} onChange={onChange} />
+        <PhaseCard phase={data.phase} date={date} onChange={onChange} />
 
         <WeightHistory />
 
@@ -247,7 +248,7 @@ export function Dashboard({
           )}
         </section>
 
-        <WorkoutLog date={date} refreshKey={refreshKey} />
+        <WorkoutLog date={date} />
 
         <Reminders />
       </div>

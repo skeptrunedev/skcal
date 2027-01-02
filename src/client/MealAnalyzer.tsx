@@ -1,26 +1,56 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, todayLocal } from "./api";
 import type { MealAnalysis } from "./api";
 import { compressImage } from "./image";
 
+type Photo = { blob: Blob; preview: string };
+
 export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
-  const [files, setFiles] = useState<File[]>([]);
-  const [previews, setPreviews] = useState<string[]>([]);
+  const [photos, setPhotos] = useState<Photo[]>([]);
   const [description, setDescription] = useState("");
+  const [compressing, setCompressing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [result, setResult] = useState<MealAnalysis | null>(null);
+  const previewsRef = useRef<string[]>([]);
 
-  function addFiles(incoming: File[]) {
+  useEffect(() => {
+    previewsRef.current = photos.map((p) => p.preview);
+  }, [photos]);
+
+  // Revoke every remaining object URL when the sheet closes/unmounts.
+  useEffect(
+    () => () => {
+      previewsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      previewsRef.current = [];
+    },
+    [],
+  );
+
+  async function addFiles(incoming: File[]) {
     if (!incoming.length) return;
-    setFiles((prev) => [...prev, ...incoming].slice(0, 5));
-    setPreviews((prev) => [...prev, ...incoming.map((f) => URL.createObjectURL(f))].slice(0, 5));
+    setCompressing(true);
     setResult(null);
     setErr(null);
+    try {
+      // Downscale + re-encode as soon as photos are picked, in parallel.
+      const compressed = await Promise.all(incoming.map((f) => compressImage(f)));
+      const entries: Photo[] = compressed.map((blob) => ({ blob, preview: URL.createObjectURL(blob) }));
+      setPhotos((prev) => {
+        const room = Math.max(0, 5 - prev.length);
+        const keep = entries.slice(0, room);
+        entries.slice(room).forEach((e) => URL.revokeObjectURL(e.preview));
+        return [...prev, ...keep];
+      });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCompressing(false);
+    }
   }
 
   function pick(e: React.ChangeEvent<HTMLInputElement>) {
-    addFiles(Array.from(e.target.files ?? []));
+    void addFiles(Array.from(e.target.files ?? []));
     e.target.value = "";
   }
 
@@ -33,17 +63,19 @@ export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
         .filter((f): f is File => f != null);
       if (imgs.length) {
         e.preventDefault();
-        addFiles(imgs);
+        void addFiles(imgs);
       }
     };
     document.addEventListener("paste", onPaste);
     return () => document.removeEventListener("paste", onPaste);
+    // addFiles only touches stable setters/imports.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function clearPhotos() {
-    previews.forEach((u) => URL.revokeObjectURL(u));
-    setFiles([]);
-    setPreviews([]);
+    photos.forEach((p) => URL.revokeObjectURL(p.preview));
+    previewsRef.current = [];
+    setPhotos([]);
   }
 
   function reset() {
@@ -93,7 +125,7 @@ export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
     );
   }
 
-  const hasPhotos = files.length > 0;
+  const hasPhotos = photos.length > 0;
   const hasText = description.trim().length > 0;
 
   return (
@@ -108,10 +140,10 @@ export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
           <span>Camera roll</span>
         </label>
       </div>
-      {previews.length > 0 && (
+      {photos.length > 0 && (
         <div className="thumbs">
-          {previews.map((src, i) => (
-            <img key={i} src={src} className="thumb" alt="" />
+          {photos.map((p, i) => (
+            <img key={i} src={p.preview} className="thumb" alt="" />
           ))}
           <button type="button" className="thumb-clear" onClick={clearPhotos} aria-label="Clear photos">
             ✕
@@ -137,19 +169,18 @@ export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
           run(async () => {
             const text = description.trim();
             if (hasPhotos) {
-              const compressed = await Promise.all(files.map((f) => compressImage(f)));
-              return api.analyzeMeal(todayLocal(), compressed, text);
+              return api.analyzeMeal(todayLocal(), photos.map((p) => p.blob), text);
             }
             return api.describeMeal(todayLocal(), text);
           })
         }
-        disabled={busy || (!hasPhotos && !hasText)}
+        disabled={busy || compressing || (!hasPhotos && !hasText)}
       >
-        {busy ? "Analyzing…" : "Analyze with AI"}
+        {busy ? "Analyzing…" : compressing ? "Preparing photos…" : "Analyze with AI"}
       </button>
       <p className="meta">
         {hasPhotos
-          ? `${files.length}/5 photos of one meal — AI estimates calories + protein.`
+          ? `${photos.length}/5 photos of one meal — AI estimates calories + protein.`
           : "Add a photo (or paste one), a description, or both — AI estimates calories + protein."}
       </p>
     </div>

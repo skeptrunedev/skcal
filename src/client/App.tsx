@@ -1,21 +1,34 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { PanelLeft, Plus } from "lucide-react";
 import type { AppMode, DashboardData } from "../shared/types";
 import { api, todayLocal } from "./api";
+import type { Billing, DashboardBundle } from "./api";
+import {
+  CACHE_KEYS,
+  clearCache,
+  getCacheAge,
+  prefetchCache,
+  seedCache,
+  setCacheScope,
+  useCached,
+} from "./cache";
+import { shiftDay } from "./dates";
 import { Dashboard } from "./Dashboard";
 import { AddSheet } from "./AddSheet";
 import { type View } from "./BottomNav";
 import { NavDrawer } from "./NavDrawer";
-import { McpInstall } from "./McpInstall";
-import { ApiKeys } from "./ApiKeys";
-import { LinkedNumbers } from "./LinkedNumbers";
-import type { Billing } from "./api";
-import { useCoachHistory, CoachThread, type CoachHistory } from "./Coach";
-import type { CoachConversation } from "./api";
+import { useCoachHistory, type CoachHistory } from "./coach-history";
 import { SignIn } from "./SignIn";
-import { Train } from "./Train";
 import { useSession, signOut } from "./auth-client";
+
+// Heavy views/modals are split into their own chunks and warmed on hover/touch
+// from the nav drawer, so Today and SignIn never download them on first paint.
+const CoachThread = lazy(() => import("./Coach").then((m) => ({ default: m.CoachThread })));
+const Train = lazy(() => import("./Train").then((m) => ({ default: m.Train })));
+const McpInstall = lazy(() => import("./McpInstall").then((m) => ({ default: m.McpInstall })));
+const ApiKeys = lazy(() => import("./ApiKeys").then((m) => ({ default: m.ApiKeys })));
+const LinkedNumbers = lazy(() => import("./LinkedNumbers").then((m) => ({ default: m.LinkedNumbers })));
 
 // We own scroll position per history entry, so stop the browser from guessing.
 if (typeof history !== "undefined" && "scrollRestoration" in history) {
@@ -28,6 +41,9 @@ type HistoryState = { view: View; scroll: number };
 
 // Where an App Store subscriber manages or cancels their plan.
 const APPLE_SUBSCRIPTIONS_URL = "https://apps.apple.com/account/subscriptions";
+// Background revalidation thresholds.
+const VISIBLE_STALE_MS = 30_000;
+const JUST_SEEDED_MS = 5_000;
 
 // Cross-fade a view swap with the View Transitions API; instant swap when
 // unsupported or reduced motion is requested. `apply` must mutate the DOM
@@ -91,36 +107,51 @@ const convIdFromPath = (path: string): string | null => {
   return m ? decodeURIComponent(m[1]) : null;
 };
 
+type IdleWindow = Window & {
+  requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  cancelIdleCallback?: (id: number) => void;
+};
+
 export default function App() {
   // Better Auth session gates the whole app: signed out → the sign-in screen,
   // signed in → the tracker. `isPending` is the initial session fetch.
   const { data: session, isPending } = useSession();
   const email = session?.user?.email ?? null;
+  // Namespace the SWR cache (and hydrate it from localStorage) before any
+  // cache read below. Idempotent per email.
+  if (email) setCacheScope(email);
   // Session carries the profile image (Gravatar/Google/uploaded); override it
   // locally after an upload so the new avatar shows without a session refetch.
   const [avatarOverride, setAvatarOverride] = useState<string | null>(null);
   const avatar = avatarOverride ?? session?.user?.image ?? null;
 
-  const [data, setData] = useState<DashboardData | null>(null);
   // The day everything on Today reflects (weight, nutrition, food log).
   const [day, setDay] = useState(() => todayLocal());
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>(readView);
   const [adding, setAdding] = useState(false);
-  const [tick, setTick] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
   const [numbersOpen, setNumbersOpen] = useState(false);
   // A live subscription bought before skcal went free, if the account has one.
-  // It only adds "Billing", so that subscriber can manage or cancel it.
+  // Loaded lazily the first time the profile menu opens (it only adds "Billing",
+  // so the first paint doesn't pay for it).
   const [billing, setBilling] = useState<Billing | null>(null);
+  const billingRequestedRef = useRef(false);
   useEffect(() => {
-    if (!email) return;
+    billingRequestedRef.current = false;
+    setBilling(null);
+  }, [email]);
+  const ensureBilling = useCallback(() => {
+    if (!email || billingRequestedRef.current) return;
+    billingRequestedRef.current = true;
     api
       .billing()
       .then(setBilling)
-      .catch(() => {});
+      .catch(() => {
+        billingRequestedRef.current = false;
+      });
   }, [email]);
   // Account-wide app mode (shared with the iOS and Android apps). "workout"
   // strips calories, food, the scale, and weigh-ins out of every screen.
@@ -158,7 +189,7 @@ export default function App() {
   const workoutOnly = mode === "workout";
   // Desktop: whether the persistent sidebar is collapsed (remembered).
   const [navCollapsed, setNavCollapsed] = useState(() => localStorage.getItem("skcal-nav-collapsed") === "1");
-  const coach = useCoachHistory();
+  const coach = useCoachHistory(email);
   const viewRef = useRef(view);
   viewRef.current = view;
 
@@ -178,7 +209,7 @@ export default function App() {
 
   // Coach handlers wrapped with URL upkeep (the hook itself stays URL-free).
   const openConversation = useCallback(
-    (conv: CoachConversation) => {
+    (conv: { id: string }) => {
       urlConvIdRef.current = conv.id;
       coach.openConversation(conv);
       if (viewRef.current === "coach") pushConvUrl();
@@ -195,8 +226,8 @@ export default function App() {
   // During setup, also re-read settings: the agent finishes onboarding (and
   // may switch to workouts only) from inside the conversation.
   const onPersisted = useCallback(
-    (id: string) => {
-      coach.onPersisted(id);
+    (id: string, firstUserText?: string) => {
+      coach.onPersisted(id, firstUserText);
       if (urlConvIdRef.current == null && viewRef.current === "coach") {
         urlConvIdRef.current = id;
         history.replaceState(history.state, "", viewPath("coach", id));
@@ -290,6 +321,8 @@ export default function App() {
   }, [swapView, coach.openById, coach.newChat]);
 
   // Seed the first entry, then keep its scroll up to date as the user scrolls.
+  // replaceState is throttled (trailing edge) so scrolling doesn't serialize
+  // history state every frame.
   useEffect(() => {
     // We restore scroll ourselves on Back/Forward; the browser's native restore
     // fires against the OLD view's DOM (clamping to 0) and its scroll event
@@ -298,60 +331,180 @@ export default function App() {
     const cur = (history.state ?? null) as Partial<HistoryState> | null;
     if (cur?.view == null) history.replaceState({ view: viewRef.current, scroll: 0 } satisfies HistoryState, "");
     let raf = 0;
+    let timer = 0;
+    let lastWrite = 0;
+    const writeScroll = () => {
+      timer = 0;
+      const st = (history.state ?? {}) as Partial<HistoryState>;
+      // Only record scroll for the view that's actually on screen — during a
+      // swap, stray scroll events must not overwrite another entry's memory.
+      if (st.view != null && st.view !== viewRef.current) return;
+      history.replaceState({ view: st.view ?? viewRef.current, scroll: window.scrollY } satisfies HistoryState, "");
+      lastWrite = Date.now();
+    };
     const onScroll = () => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        const st = (history.state ?? {}) as Partial<HistoryState>;
-        // Only record scroll for the view that's actually on screen — during a
-        // swap, stray scroll events must not overwrite another entry's memory.
-        if (st.view != null && st.view !== viewRef.current) return;
-        history.replaceState({ view: st.view ?? viewRef.current, scroll: window.scrollY } satisfies HistoryState, "");
+        const wait = 200 - (Date.now() - lastWrite);
+        if (wait <= 0) {
+          if (timer) {
+            window.clearTimeout(timer);
+            timer = 0;
+          }
+          writeScroll();
+        } else if (!timer) {
+          timer = window.setTimeout(writeScroll, wait);
+        }
       });
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       window.removeEventListener("scroll", onScroll);
       cancelAnimationFrame(raf);
+      if (timer) window.clearTimeout(timer);
     };
   }, []);
 
-  const load = useCallback(() => {
-    api
-      .dashboard(day)
-      .then((d) => {
-        setData(d);
-        setError(null);
-      })
-      .catch((e) => setError(String(e)));
-  }, [day]);
+  // ---- Today data: one dashboard bundle request seeds every cached card ----
+  const dayRef = useRef(day);
+  dayRef.current = day;
+  const emailRef = useRef(email);
+  emailRef.current = email;
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
-  // refresh dashboard totals AND signal child lists (FoodLog) to refetch
+  const seedDashboardBundle = useCallback((d: string, b: DashboardBundle): DashboardData => {
+    if (b.meals) seedCache(CACHE_KEYS.meals(d), b.meals);
+    if (b.workouts) seedCache(CACHE_KEYS.workouts(d), b.workouts);
+    if (b.reminders) seedCache(CACHE_KEYS.reminders, b.reminders);
+    if (b.weights) seedCache(CACHE_KEYS.weights, b.weights);
+    const core: DashboardData = {
+      weight: b.weight,
+      targets: b.targets,
+      measurementsLatest: b.measurementsLatest,
+      shoulderToWaist: b.shoulderToWaist,
+      nutritionToday: b.nutritionToday,
+      phase: b.phase,
+    };
+    seedCache(CACHE_KEYS.dashboard(d), core);
+    return core;
+  }, []);
+
+  const fetchDay = useCallback(
+    async (d: string, signal?: AbortSignal): Promise<DashboardData> => {
+      const b = await api.dashboardBundle(d, signal);
+      return seedDashboardBundle(d, b);
+    },
+    [seedDashboardBundle],
+  );
+
+  const load = useCallback(
+    (opts?: { force?: boolean }) => {
+      const d = dayRef.current;
+      if (!emailRef.current) return;
+      // Sequence + abort guard: a rapid date navigation cancels the previous
+      // request and ignores its (late) settlement.
+      const seq = ++loadSeqRef.current;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      const key = CACHE_KEYS.dashboard(d);
+      const age = getCacheAge(key);
+      if (!opts?.force && age != null && age < JUST_SEEDED_MS) {
+        setError(null);
+        return;
+      }
+      setError(null);
+      const ac = new AbortController();
+      loadAbortRef.current = ac;
+      fetchDay(d, ac.signal)
+        .then(() => {
+          if (seq === loadSeqRef.current) setError(null);
+        })
+        .catch((e) => {
+          if (ac.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
+          if (seq === loadSeqRef.current) setError(String(e));
+        });
+    },
+    [fetchDay],
+  );
+
+  // refresh dashboard totals AND re-seed every cached child list from the
+  // single bundle request.
   const reloadAll = useCallback(() => {
-    load();
-    setTick((t) => t + 1);
+    load({ force: true });
   }, [load]);
 
   // Only load the dashboard once we have a signed-in identity.
   useEffect(() => {
     if (email) load();
-  }, [email, load]);
+    else {
+      loadAbortRef.current?.abort();
+      loadSeqRef.current += 1;
+    }
+  }, [email, day, load]);
 
-  // Landing back on Today refetches: the agent (or the iMessage agent, while
-  // this tab sat in the background) may have logged food since the last fetch,
-  // so the calorie/protein totals would otherwise be stale until a reload.
+  useEffect(() => () => loadAbortRef.current?.abort(), []);
+
+  // Keep the displayed dashboard in sync with the cache (instant on switch).
+  const data = useCached<DashboardData>(email ? CACHE_KEYS.dashboard(day) : null) ?? null;
+
+  // Idle prefetch of the adjacent days so flipping the day strip paints from
+  // cache with no request on the critical path.
+  const prefetchDay = useCallback(
+    (d: string) => {
+      const key = CACHE_KEYS.dashboard(d);
+      const age = getCacheAge(key);
+      if (age != null && age < VISIBLE_STALE_MS) return;
+      void prefetchCache<DashboardData>(key, (signal) => fetchDay(d, signal), { staleTime: VISIBLE_STALE_MS });
+    },
+    [fetchDay],
+  );
+
+  useEffect(() => {
+    if (!email) return;
+    let cancelled = false;
+    let timer = 0;
+    const run = () => {
+      if (cancelled) return;
+      prefetchDay(shiftDay(day, -1));
+      prefetchDay(shiftDay(day, 1));
+    };
+    const w = window as IdleWindow;
+    if (typeof w.requestIdleCallback === "function") {
+      const id = w.requestIdleCallback(run, { timeout: 1500 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(id);
+      };
+    }
+    timer = window.setTimeout(run, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [day, email, prefetchDay]);
+
+  const revalidateTodayIfStale = useCallback((thresholdMs = VISIBLE_STALE_MS) => {
+    const age = getCacheAge(CACHE_KEYS.dashboard(dayRef.current));
+    if (age == null || age > thresholdMs) load({ force: true });
+  }, [load]);
+
+  // Landing back on Today revalidates silently when the cached snapshot is
+  // stale: the agent (or the iMessage agent, while this tab sat in the
+  // background) may have logged food since the last fetch.
   const prevViewRef = useRef(view);
   useEffect(() => {
     const prev = prevViewRef.current;
     prevViewRef.current = view;
-    if (view === "today" && prev !== "today") reloadAll();
-  }, [view, reloadAll]);
+    if (view === "today" && prev !== "today") revalidateTodayIfStale();
+  }, [view, revalidateTodayIfStale]);
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === "visible" && viewRef.current === "today") reloadAll();
+      if (document.visibilityState === "visible" && viewRef.current === "today") revalidateTodayIfStale();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [reloadAll]);
+  }, [revalidateTodayIfStale]);
   useEffect(() => {
     if (!drawerOpen) return;
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && setDrawerOpen(false);
@@ -366,6 +519,7 @@ export default function App() {
   if (!email) return <SignIn />;
 
   const signOutAndReload = async () => {
+    clearCache();
     await signOut();
     // Drop any signed-in view state and re-render the gate.
     window.location.reload();
@@ -423,6 +577,7 @@ export default function App() {
                 }
               : null
         }
+        onProfileOpen={ensureBilling}
         coach={coachNav}
       />
 
@@ -448,19 +603,31 @@ export default function App() {
 
         <main className={`shell ${view === "coach" ? "shell-coach" : ""}`}>
           {error && <p className="form-err">{error}</p>}
-          {!data && !error && <p className="meta">loading…</p>}
-          {data && view === "today" && <Dashboard data={data} date={day} onDateChange={setDay} refreshKey={tick} onChange={reloadAll} workoutOnly={workoutOnly} />}
-          {data && view === "train" && <Train />}
-          {data && view === "coach" && (
-            <CoachThread
-              key={coach.session.key}
-              initialMessages={coach.session.messages}
-              initialConversationId={coach.session.convId}
-              onPersisted={onPersisted}
-              workoutOnly={workoutOnly}
-              onboarding={onboarded === false}
-              onSkipOnboarding={skipOnboarding}
-            />
+          {view === "today" && !data && !error && <p className="meta">loading…</p>}
+          {data && view === "today" && (
+            <Dashboard data={data} date={day} onDateChange={setDay} onChange={reloadAll} workoutOnly={workoutOnly} />
+          )}
+          {view === "train" && (
+            <Suspense fallback={<p className="meta">loading…</p>}>
+              <Train />
+            </Suspense>
+          )}
+          {view === "coach" && (
+            <Suspense fallback={<p className="meta">loading…</p>}>
+              {coach.session.loading ? (
+                <p className="meta">loading…</p>
+              ) : (
+                <CoachThread
+                  key={coach.session.key}
+                  initialMessages={coach.session.messages}
+                  initialConversationId={coach.session.convId}
+                  onPersisted={onPersisted}
+                  workoutOnly={workoutOnly}
+                  onboarding={onboarded === false}
+                  onSkipOnboarding={skipOnboarding}
+                />
+              )}
+            </Suspense>
           )}
         </main>
       </div>
@@ -469,14 +636,17 @@ export default function App() {
         <AddSheet
           onClose={() => setAdding(false)}
           onChange={reloadAll}
+          date={day}
           // If today's weigh-in is already logged, open straight to nutrition.
           defaultTab={weightLoggedToday(data) ? "nutrition" : "weight"}
         />
       )}
 
-      {mcpOpen && <McpInstall onClose={() => setMcpOpen(false)} />}
-      {keysOpen && <ApiKeys onClose={() => setKeysOpen(false)} />}
-      {numbersOpen && <LinkedNumbers onClose={() => setNumbersOpen(false)} />}
+      <Suspense fallback={null}>
+        {mcpOpen && <McpInstall onClose={() => setMcpOpen(false)} />}
+        {keysOpen && <ApiKeys onClose={() => setKeysOpen(false)} />}
+        {numbersOpen && <LinkedNumbers onClose={() => setNumbersOpen(false)} />}
+      </Suspense>
     </div>
   );
 }

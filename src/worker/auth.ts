@@ -151,9 +151,22 @@ export function smsAllowed(e164: string): boolean {
   return e164.startsWith(SMS_COUNTRY_PREFIX);
 }
 
+// One drizzle instance per D1 binding per isolate: building the adapter is
+// cheap but not free, and the same binding is handed to every request.
+const makeDrizzle = (database: D1Database) => drizzle(database, { schema });
+const drizzleCache = new WeakMap<D1Database, ReturnType<typeof makeDrizzle>>();
+function dbFor(database: D1Database) {
+  let d = drizzleCache.get(database);
+  if (!d) {
+    d = makeDrizzle(database);
+    drizzleCache.set(database, d);
+  }
+  return d;
+}
+
 export function makeAuth(env: AuthEnv) {
   return betterAuth({
-    database: drizzleAdapter(drizzle(env.DB, { schema }), { provider: "sqlite" }),
+    database: drizzleAdapter(dbFor(env.DB), { provider: "sqlite" }),
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
     trustedOrigins: ["https://admin.skcal.fit"],
@@ -163,6 +176,10 @@ export function makeAuth(env: AuthEnv) {
     session: {
       expiresIn: 60 * 60 * 24 * 365,
       updateAge: 60 * 60 * 24,
+      // 5-minute HMAC-signed cookie cache: browsers skip the D1 session lookup
+      // entirely while the cached cookie is valid (bearer clients don't get
+      // this cookie, so the Worker keeps its own short-lived bearer cache).
+      cookieCache: { enabled: true, maxAge: 300 },
     },
     // Session cookie is scoped to .skcal.fit so the admin subdomain (same
     // worker, different hostname) sees the same session.
@@ -246,7 +263,7 @@ export function makeAuth(env: AuthEnv) {
           // yet, adopt it — the session then lands on that account instead of
           // minting a fresh one.
           try {
-            const db = drizzle(env.DB, { schema });
+            const db = dbFor(env.DB);
             const taken = await db.select({ id: schema.user.id }).from(schema.user).where(eq(schema.user.phoneNumber, phone)).limit(1);
             if (!taken.length) {
               const chan = await db
@@ -274,7 +291,7 @@ export function makeAuth(env: AuthEnv) {
         // iMessage agent works immediately after phone sign-in.
         callbackOnVerification: async ({ phoneNumber: phone, user }) => {
           try {
-            const db = drizzle(env.DB, { schema });
+            const db = dbFor(env.DB);
             const existing = await db
               .select({ id: schema.linkedChannels.id })
               .from(schema.linkedChannels)
@@ -310,3 +327,18 @@ export function makeAuth(env: AuthEnv) {
 }
 
 export type Auth = ReturnType<typeof makeAuth>;
+
+// Isolate-level singleton: constructing Better Auth per request is wasteful
+// and its cookie-cache/plugin state is per-instance. Keyed on the auth secret +
+// base URL so one isolate serves one deployment from the same instance.
+const authCache = new Map<string, Auth>();
+
+export function getAuth(env: AuthEnv): Auth {
+  const key = `${env.BETTER_AUTH_SECRET ?? ""}:${env.BETTER_AUTH_URL ?? ""}`;
+  let auth = authCache.get(key);
+  if (!auth) {
+    auth = makeAuth(env);
+    authCache.set(key, auth);
+  }
+  return auth;
+}

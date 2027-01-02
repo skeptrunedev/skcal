@@ -914,34 +914,46 @@ const nowMs = sql`(unixepoch() * 1000)`;
  *           example: "A meat pie runs about 550 kcal and 15 g protein. That eats a big chunk of your 1850 kcal budget for little protein — skip it. Have three eggs and Greek yogurt instead to hit protein without blowing the day."
  */
 
-export const weightReadings = sqliteTable("weight_readings", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userEmail: text("user_email").notNull().default(""),
-  ts: integer("ts", { mode: "timestamp_ms" }).notNull().default(nowMs),
-  weightKg: real("weight_kg").notNull(),
-  bodyFatPct: real("body_fat_pct"),
-  note: text("note"),
-  source: text("source", { enum: ["scale", "manual"] }).notNull().default("manual"),
-  rawPayload: text("raw_payload"),
-});
+export const weightReadings = sqliteTable(
+  "weight_readings",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userEmail: text("user_email").notNull().default(""),
+    ts: integer("ts", { mode: "timestamp_ms" }).notNull().default(nowMs),
+    weightKg: real("weight_kg").notNull(),
+    bodyFatPct: real("body_fat_pct"),
+    note: text("note"),
+    source: text("source", { enum: ["scale", "manual"] }).notNull().default("manual"),
+    rawPayload: text("raw_payload"),
+  },
+  (t) => [index("weight_readings_user_ts_idx").on(t.userEmail, t.ts)],
+);
 
-export const measurements = sqliteTable("measurements", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userEmail: text("user_email").notNull().default(""),
-  ts: integer("ts", { mode: "timestamp_ms" }).notNull().default(nowMs),
-  site: text("site").notNull(), // shoulders|chest|arm_l|arm_r|waist|neck|thigh|glutes|forearm_l|forearm_r|calf_l|calf_r|custom
-  valueCm: real("value_cm").notNull(),
-  source: text("source", { enum: ["tape", "manual"] }).notNull().default("manual"),
-});
+export const measurements = sqliteTable(
+  "measurements",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userEmail: text("user_email").notNull().default(""),
+    ts: integer("ts", { mode: "timestamp_ms" }).notNull().default(nowMs),
+    site: text("site").notNull(), // shoulders|chest|arm_l|arm_r|waist|neck|thigh|glutes|forearm_l|forearm_r|calf_l|calf_r|custom
+    valueCm: real("value_cm").notNull(),
+    source: text("source", { enum: ["tape", "manual"] }).notNull().default("manual"),
+  },
+  (t) => [index("measurements_user_ts_idx").on(t.userEmail, t.ts)],
+);
 
-export const photos = sqliteTable("photos", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userEmail: text("user_email").notNull().default(""),
-  ts: integer("ts", { mode: "timestamp_ms" }).notNull().default(nowMs),
-  r2Key: text("r2_key").notNull(),
-  pose: text("pose", { enum: ["front", "side", "back"] }),
-  notes: text("notes"),
-});
+export const photos = sqliteTable(
+  "photos",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userEmail: text("user_email").notNull().default(""),
+    ts: integer("ts", { mode: "timestamp_ms" }).notNull().default(nowMs),
+    r2Key: text("r2_key").notNull(),
+    pose: text("pose", { enum: ["front", "side", "back"] }),
+    notes: text("notes"),
+  },
+  (t) => [index("photos_user_idx").on(t.userEmail)],
+);
 
 // One targets row per user.
 export const targets = sqliteTable("targets", {
@@ -988,35 +1000,47 @@ export const nutritionDays = sqliteTable(
 );
 
 // A logged meal: one AI photo-analysis (or manual add). Photos live in R2.
-export const meals = sqliteTable("meals", {
-  id: text("id").primaryKey(), // uuid
-  userEmail: text("user_email").notNull().default(""),
-  date: text("date").notNull(), // YYYY-MM-DD
-  note: text("note"),
-  photoKeys: text("photo_keys"), // JSON array of R2 object keys
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
-});
+export const meals = sqliteTable(
+  "meals",
+  {
+    id: text("id").primaryKey(), // uuid
+    userEmail: text("user_email").notNull().default(""),
+    date: text("date").notNull(), // YYYY-MM-DD
+    note: text("note"),
+    photoKeys: text("photo_keys"), // JSON array of R2 object keys
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
+  },
+  (t) => [index("meals_user_date_created_idx").on(t.userEmail, t.date, t.createdAt)],
+);
 
 // Per-food line items; SUM per (user, date) rolls up into nutrition_days.
-export const nutritionItems = sqliteTable("nutrition_items", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userEmail: text("user_email").notNull().default(""),
-  mealId: text("meal_id"),
-  date: text("date").notNull(),
-  name: text("name").notNull(),
-  kcal: integer("kcal").notNull(),
-  proteinG: real("protein_g").notNull(),
-  source: text("source", { enum: ["ai", "manual"] }).notNull().default("ai"),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
-});
+export const nutritionItems = sqliteTable(
+  "nutrition_items",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userEmail: text("user_email").notNull().default(""),
+    mealId: text("meal_id"),
+    date: text("date").notNull(),
+    name: text("name").notNull(),
+    kcal: integer("kcal").notNull(),
+    proteinG: real("protein_g").notNull(),
+    source: text("source", { enum: ["ai", "manual"] }).notNull().default("ai"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
+  },
+  (t) => [index("nutrition_items_user_date_idx").on(t.userEmail, t.date), index("nutrition_items_meal_idx").on(t.mealId)],
+);
 
-export const ingestTokens = sqliteTable("ingest_tokens", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userEmail: text("user_email"),
-  tokenHash: text("token_hash").notNull(),
-  label: text("label"),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
-});
+export const ingestTokens = sqliteTable(
+  "ingest_tokens",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userEmail: text("user_email"),
+    tokenHash: text("token_hash").notNull(),
+    label: text("label"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
+  },
+  (t) => [index("ingest_tokens_user_idx").on(t.userEmail), index("ingest_tokens_token_hash_idx").on(t.tokenHash)],
+);
 
 // Saved AI-coach conversations (one row per thread) + their messages, so the
 // user can browse and locally search past chats. Scoped by user_email.
@@ -1029,7 +1053,7 @@ export const coachConversations = sqliteTable(
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => ({ userIdx: index("coach_conversations_user_idx").on(t.userEmail) }),
+  (t) => ({ userIdx: index("coach_conversations_user_idx").on(t.userEmail), userUpdatedIdx: index("coach_conversations_user_updated_idx").on(t.userEmail, t.updatedAt) }),
 );
 
 export const coachMessages = sqliteTable(
@@ -1041,7 +1065,7 @@ export const coachMessages = sqliteTable(
     content: text("content").notNull(),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => ({ convIdx: index("coach_messages_conversation_idx").on(t.conversationId) }),
+  (t) => ({ convIdx: index("coach_messages_conversation_idx").on(t.conversationId), convIdIdx: index("coach_messages_conversation_id_idx").on(t.conversationId, t.id) }),
 );
 
 // ---------------------------------------------------------------------------
@@ -1142,20 +1166,24 @@ export const verification = sqliteTable(
 // Google + magic-link login). Column names mirror the snake_case convention of
 // the other Better Auth tables; model/export names match Better Auth's models.
 // ---------------------------------------------------------------------------
-export const oauthApplication = sqliteTable("oauth_application", {
-  id: text("id").primaryKey(),
-  clientId: text("client_id").notNull(),
-  clientSecret: text("client_secret"),
-  icon: text("icon"),
-  name: text("name").notNull(),
-  redirectUrls: text("redirect_urls").notNull(),
-  metadata: text("metadata"),
-  type: text("type").notNull(),
-  disabled: integer("disabled", { mode: "boolean" }),
-  userId: text("user_id"),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
-});
+export const oauthApplication = sqliteTable(
+  "oauth_application",
+  {
+    id: text("id").primaryKey(),
+    clientId: text("client_id").notNull(),
+    clientSecret: text("client_secret"),
+    icon: text("icon"),
+    name: text("name").notNull(),
+    redirectUrls: text("redirect_urls").notNull(),
+    metadata: text("metadata"),
+    type: text("type").notNull(),
+    disabled: integer("disabled", { mode: "boolean" }),
+    userId: text("user_id"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
+  },
+  (t) => [index("oauth_application_user_idx").on(t.userId)],
+);
 
 export const oauthAccessToken = sqliteTable(
   "oauth_access_token",
@@ -1171,7 +1199,7 @@ export const oauthAccessToken = sqliteTable(
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (table) => [index("oauth_access_token_access_token_idx").on(table.accessToken)],
+  (table) => [index("oauth_access_token_access_token_idx").on(table.accessToken), index("oauth_access_token_user_idx").on(table.userId)],
 );
 
 export const oauthConsent = sqliteTable(
@@ -1253,6 +1281,7 @@ export const linkedChannels = sqliteTable(
   (t) => [
     index("linked_channels_user_idx").on(t.userEmail),
     index("linked_channels_value_idx").on(t.kind, t.value),
+    index("linked_channels_user_kind_idx").on(t.userEmail, t.kind),
   ],
 );
 
@@ -1267,7 +1296,7 @@ export const agentMemories = sqliteTable(
     content: text("content").notNull(),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => [index("agent_memories_user_idx").on(t.userEmail)],
+  (t) => [index("agent_memories_user_idx").on(t.userEmail), index("agent_memories_user_created_idx").on(t.userEmail, t.createdAt)],
 );
 
 // Workout log: today the user describes what happened in their own words and
@@ -1338,7 +1367,12 @@ export const textMeRequests = sqliteTable(
     message: text("message"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => [index("text_me_requests_status_idx").on(t.status), index("text_me_requests_phone_idx").on(t.phone)],
+  (t) => [
+    index("text_me_requests_status_idx").on(t.status),
+    index("text_me_requests_phone_idx").on(t.phone),
+    index("text_me_requests_status_created_idx").on(t.status, t.createdAt),
+    index("text_me_requests_phone_created_idx").on(t.phone, t.createdAt),
+  ],
 );
 
 // Agentic reminders: the user's standing ask ("remind me to log lunch") plus a
@@ -1362,7 +1396,11 @@ export const reminders = sqliteTable(
     lastSentAt: integer("last_sent_at"), // ms epoch of the last actually-enqueued text
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => [index("reminders_user_idx").on(t.userEmail), index("reminders_next_fire_idx").on(t.enabled, t.nextFireAt)],
+  (t) => [
+    index("reminders_user_idx").on(t.userEmail),
+    index("reminders_next_fire_idx").on(t.enabled, t.nextFireAt),
+    index("reminders_user_created_idx").on(t.userEmail, t.createdAt),
+  ],
 );
 
 // Goal phases: a bulk, cut, or maintenance block with a planned weekly rate of
@@ -1387,7 +1425,7 @@ export const phases = sqliteTable(
     note: text("note"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => [index("phases_user_idx").on(t.userEmail, t.startDate)],
+  (t) => [index("phases_user_idx").on(t.userEmail, t.startDate), index("phases_user_ended_idx").on(t.userEmail, t.endedDate)],
 );
 
 // Mesocycle training, modeled on RP Hypertrophy: a mesocycle is `weeks` long
@@ -1424,7 +1462,7 @@ export const mesocycles = sqliteTable(
     notes: text("notes"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
   },
-  (t) => [index("mesocycles_user_idx").on(t.userEmail, t.status)],
+  (t) => [index("mesocycles_user_idx").on(t.userEmail, t.status), index("mesocycles_user_status_created_idx").on(t.userEmail, t.status, t.createdAt)],
 );
 
 export const mesoDays = sqliteTable(
@@ -1439,7 +1477,7 @@ export const mesoDays = sqliteTable(
     // later for a day added mid-mesocycle (its earlier weeks don't exist).
     firstWeek: integer("first_week").notNull().default(1),
   },
-  (t) => [index("meso_days_meso_idx").on(t.mesoId)],
+  (t) => [index("meso_days_meso_idx").on(t.mesoId), index("meso_days_user_idx").on(t.userEmail)],
 );
 
 export const mesoSlots = sqliteTable(
@@ -1455,7 +1493,7 @@ export const mesoSlots = sqliteTable(
     exerciseName: text("exercise_name").notNull(),
     equipment: text("equipment").notNull(),
   },
-  (t) => [index("meso_slots_meso_idx").on(t.mesoId)],
+  (t) => [index("meso_slots_meso_idx").on(t.mesoId), index("meso_slots_day_idx").on(t.dayId), index("meso_slots_user_idx").on(t.userEmail)],
 );
 
 export const mesoSets = sqliteTable(
@@ -1477,7 +1515,12 @@ export const mesoSets = sqliteTable(
     reps: integer("reps"), // logged
     loggedAt: integer("logged_at", { mode: "timestamp_ms" }), // null = not done yet
   },
-  (t) => [index("meso_sets_meso_idx").on(t.mesoId, t.week), index("meso_sets_user_idx").on(t.userEmail, t.loggedAt)],
+  (t) => [
+    index("meso_sets_meso_idx").on(t.mesoId, t.week),
+    index("meso_sets_user_idx").on(t.userEmail, t.loggedAt),
+    index("meso_sets_slot_week_idx").on(t.slotId, t.week),
+    index("meso_sets_day_idx").on(t.dayId),
+  ],
 );
 
 // Per-muscle feedback for one session (week, day), RP's autoregulation input:
@@ -1497,7 +1540,7 @@ export const mesoFeedback = sqliteTable(
     jointPain: integer("joint_pain"),
     workload: integer("workload"),
   },
-  (t) => [primaryKey({ columns: [t.mesoId, t.dayId, t.week, t.muscle] })],
+  (t) => [primaryKey({ columns: [t.mesoId, t.dayId, t.week, t.muscle] }), index("meso_feedback_user_idx").on(t.userEmail)],
 );
 
 // A finished session (week, day). Completing one also writes a `workouts` row
@@ -1513,5 +1556,5 @@ export const mesoSessions = sqliteTable(
     completedAt: integer("completed_at", { mode: "timestamp_ms" }).notNull().default(nowMs),
     workoutId: text("workout_id"),
   },
-  (t) => [primaryKey({ columns: [t.mesoId, t.dayId, t.week] })],
+  (t) => [primaryKey({ columns: [t.mesoId, t.dayId, t.week] }), index("meso_sessions_user_idx").on(t.userEmail)],
 );

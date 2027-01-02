@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo } from "react";
 import { View, Text, Pressable, StyleSheet, Alert } from "react-native";
 import { makeStyles, useTheme } from "./theme";
 import { Workout, deleteWorkout } from "./api";
@@ -6,10 +6,17 @@ import { XIcon } from "./icons";
 
 // The day's workouts, mirroring the web WorkoutLog card: each one's summary,
 // its description when that adds anything, and a remove button.
-export function WorkoutsCard({ workouts, day, onChanged }: { workouts: Workout[] | null; day: string; onChanged: () => void }) {
+export const WorkoutsCard = memo(function WorkoutsCard({
+  workouts,
+  day,
+  onOptimistic,
+}: {
+  workouts: Workout[] | null;
+  day: string;
+  onOptimistic: (next: Workout[]) => void;
+}) {
   const s = useS();
   const { c } = useTheme();
-  const [busy, setBusy] = useState<string | null>(null);
 
   const remove = (w: Workout) =>
     Alert.alert("Remove this workout?", w.summary, [
@@ -18,14 +25,14 @@ export function WorkoutsCard({ workouts, day, onChanged }: { workouts: Workout[]
         text: "Remove",
         style: "destructive",
         onPress: async () => {
-          setBusy(w.id);
+          if (!workouts) return;
+          const prev = workouts;
+          onOptimistic(prev.filter((x) => x.id !== w.id));
           try {
             await deleteWorkout(w.id);
-            onChanged();
           } catch (e) {
+            onOptimistic(prev);
             Alert.alert("Couldn’t remove the workout", e instanceof Error ? e.message : String(e));
-          } finally {
-            setBusy(null);
           }
         },
       },
@@ -47,7 +54,6 @@ export function WorkoutsCard({ workouts, day, onChanged }: { workouts: Workout[]
             </View>
             <Pressable
               style={s.x}
-              disabled={busy != null}
               onPress={() => remove(w)}
               accessibilityRole="button"
               accessibilityLabel="Remove workout"
@@ -60,7 +66,7 @@ export function WorkoutsCard({ workouts, day, onChanged }: { workouts: Workout[]
       )}
     </View>
   );
-}
+});
 
 const useS = makeStyles((c) =>
   StyleSheet.create({

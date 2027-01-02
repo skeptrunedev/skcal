@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { View, Text, Pressable, StyleSheet, Platform } from "react-native";
+import { memo, useEffect, useState } from "react";
+import { View, Text, Pressable, StyleSheet, Platform, Alert } from "react-native";
 import { makeStyles, useTheme, type Palette } from "./theme";
 import { Phase, startPhase, endPhase, todayLocal } from "./api";
 import { Sheet, Field } from "./Sheet";
@@ -31,45 +31,62 @@ function dayLabel(date: string): string {
   return new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 }
 
-export function PhaseCard({ phase, onChange }: { phase: Phase | null; onChange: () => void }) {
+export const PhaseCard = memo(function PhaseCard({
+  phase,
+  onChange,
+}: {
+  phase: Phase | null;
+  onChange: () => void;
+}) {
   const s = useS();
   const { c } = useTheme();
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Optimistic phase shown ahead of the server's revalidation.
+  const [localPhase, setLocalPhase] = useState<Phase | null | undefined>(undefined);
+  useEffect(() => {
+    setLocalPhase(undefined);
+  }, [phase]);
+  const current = localPhase !== undefined ? localPhase : phase;
 
   const end = async () => {
-    if (!phase) return;
+    if (!current) return;
+    const prev = current;
+    setLocalPhase(null);
     setBusy(true);
     try {
-      await endPhase(phase.id, todayLocal());
+      await endPhase(prev.id, todayLocal());
       onChange();
+    } catch (e) {
+      setLocalPhase(prev);
+      Alert.alert("Couldn’t end the phase", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const p = phase?.progress;
+  const p = current?.progress;
   const status = p ? STATUS[p.status] : null;
   return (
     <View style={s.card}>
       <View style={s.cardHead}>
-        <Text style={[s.cardLabel, s.shrink]}>PHASE{phase ? ` / ${phase.kind.toUpperCase()}` : ""}</Text>
+        <Text style={[s.cardLabel, s.shrink]}>PHASE{current ? ` / ${current.kind.toUpperCase()}` : ""}</Text>
         {status && <Text style={[s.status, { color: c[status[0]] }]}>{status[1]}</Text>}
       </View>
-      {!phase || !p ? (
+      {!current || !p ? (
         <Text style={s.empty}>no goal phase set, start a bulk, cut, or maintenance block</Text>
       ) : (
         <>
           <Text style={s.insight}>
             Week {Math.floor(p.weeksElapsed) + 1}
             {p.weeksPlanned ? ` of ${Math.ceil(p.weeksPlanned)}` : ""}
-            {p.changeLb != null ? `, ${signed(p.changeLb, 1)} lb since ${dayLabel(phase.startDate)}` : ""}
+            {p.changeLb != null ? `, ${signed(p.changeLb, 1)} lb since ${dayLabel(current.startDate)}` : ""}
           </Text>
           <View style={s.row}>
             <Text style={s.rowLabel}>PLANNED</Text>
             <Text style={s.rowVal}>
               {p.plannedLbPerWeek != null ? signed(p.plannedLbPerWeek) : "—"}
-              <Text style={s.unit}> lb/wk · {phase.ratePctPerWeek != null ? signed(phase.ratePctPerWeek) : "—"}%</Text>
+              <Text style={s.unit}> lb/wk · {current.ratePctPerWeek != null ? signed(current.ratePctPerWeek) : "—"}%</Text>
             </Text>
           </View>
           <View style={s.row}>
@@ -80,30 +97,47 @@ export function PhaseCard({ phase, onChange }: { phase: Phase | null; onChange: 
             </Text>
           </View>
           <Text style={s.meta}>
-            {phase.dailyKcalTarget != null ? `${phase.dailyKcalTarget} kcal` : "calories unchanged"}
-            {phase.proteinTargetG != null ? ` · ${phase.proteinTargetG} g protein` : ""}
-            {phase.goalWeightLb != null ? ` · goal ${phase.goalWeightLb} lb` : ""}
-            {phase.plannedEndDate ? ` · until ${phase.plannedEndDate}` : ""}
+            {current.dailyKcalTarget != null ? `${current.dailyKcalTarget} kcal` : "calories unchanged"}
+            {current.proteinTargetG != null ? ` · ${current.proteinTargetG} g protein` : ""}
+            {current.goalWeightLb != null ? ` · goal ${current.goalWeightLb} lb` : ""}
+            {current.plannedEndDate ? ` · until ${current.plannedEndDate}` : ""}
           </Text>
         </>
       )}
       <View style={s.actions}>
-        {phase && (
+        {current && (
           <Pressable style={[s.actionGhost, busy && s.dim]} onPress={end} disabled={busy} accessibilityRole="button">
-            <Text style={s.actionGhostText}>End {phase.kind}</Text>
+            <Text style={s.actionGhostText}>End {current.kind}</Text>
           </Pressable>
         )}
         <Pressable style={s.actionGhost} onPress={() => setEditing(true)} accessibilityRole="button">
-          <Text style={s.actionGhostText}>{phase ? "New phase" : "Start a phase"}</Text>
+          <Text style={s.actionGhostText}>{current ? "New phase" : "Start a phase"}</Text>
         </Pressable>
       </View>
       {/* Remounted per open so the fields start fresh, like the web sheet. */}
-      {editing && <PhaseSheet current={phase} onClose={() => setEditing(false)} onSaved={onChange} />}
+      {editing && (
+        <PhaseSheet
+          current={current}
+          onOptimistic={setLocalPhase}
+          onClose={() => setEditing(false)}
+          onSaved={onChange}
+        />
+      )}
     </View>
   );
-}
+});
 
-function PhaseSheet({ current, onClose, onSaved }: { current: Phase | null; onClose: () => void; onSaved: () => void }) {
+function PhaseSheet({
+  current,
+  onOptimistic,
+  onClose,
+  onSaved,
+}: {
+  current: Phase | null;
+  onOptimistic: (phase: Phase | null) => void;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
   const s = useS();
   const [kind, setKind] = useState<Phase["kind"]>(current?.kind === "bulk" ? "cut" : "bulk");
   const [rate, setRate] = useState(DEFAULT_RATE[kind]);
@@ -118,21 +152,50 @@ function PhaseSheet({ current, onClose, onSaved }: { current: Phase | null; onCl
     // No native date picker in this app: the end date is typed, so check its shape here.
     if (end.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(end.trim())) return setError("Planned end must be YYYY-MM-DD");
     setError(null);
+    const prev = current;
+    const input = {
+      kind,
+      ratePctPerWeek: rate.trim() ? Number(rate) : null,
+      plannedEndDate: end.trim() || null,
+      dailyKcal: kcal.trim() ? Number(kcal) : null,
+      proteinG: protein.trim() ? Number(protein) : null,
+    };
+    // Optimistic placeholder so the card updates before the round trip.
+    onOptimistic({
+      id: `pending-${Date.now()}`,
+      kind,
+      startDate: todayLocal(),
+      plannedEndDate: input.plannedEndDate,
+      endedDate: null,
+      active: true,
+      startWeightLb: prev?.startWeightLb ?? null,
+      goalWeightLb: prev?.goalWeightLb ?? null,
+      ratePctPerWeek: input.ratePctPerWeek,
+      dailyKcalTarget: input.dailyKcal ?? prev?.dailyKcalTarget ?? null,
+      proteinTargetG: input.proteinG ?? prev?.proteinTargetG ?? null,
+      note: null,
+      progress: {
+        weeksElapsed: 0,
+        weeksPlanned: null,
+        latestWeightLb: null,
+        changeLb: null,
+        plannedLbPerWeek: null,
+        actualLbPerWeek: null,
+        actualPctPerWeek: null,
+        status: "not_enough_data",
+      },
+    });
     setSaving(true);
     try {
-      const r = await startPhase(todayLocal(), {
-        kind,
-        ratePctPerWeek: rate.trim() ? Number(rate) : null,
-        plannedEndDate: end.trim() || null,
-        dailyKcal: kcal.trim() ? Number(kcal) : null,
-        proteinG: protein.trim() ? Number(protein) : null,
-      });
+      const r = await startPhase(todayLocal(), input);
+      onOptimistic(r.phase);
       onSaved();
       if (r.kcalSource === "unchanged") {
         // Not enough logs to estimate maintenance: say so instead of guessing.
         setNote("Started. Calories stayed as they were, there isn't enough logged intake yet to estimate maintenance. Ask the agent to set them, or enter them here.");
       } else onClose();
     } catch (e) {
+      onOptimistic(prev);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
