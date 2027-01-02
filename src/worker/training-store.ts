@@ -3,7 +3,7 @@
 // are plain JSON (weights in pounds); failures are { error } like the other
 // *ForUser helpers. Programming math lives in ./training.
 import { drizzle } from "drizzle-orm/d1";
-import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "../db/schema";
 import { BUILTIN_EXERCISES, MUSCLES, TEMPLATES } from "./training-data";
@@ -845,12 +845,28 @@ export async function setFeedbackForUser(
   mesoId: string,
   input: { week?: unknown; day?: unknown; muscle?: unknown } & Partial<Record<FeedbackKey, unknown>>,
 ) {
-  const L = await loadMeso(c, email, mesoId);
-  if (!L) return { error: "no mesocycle with that id" };
+  const d = db(c);
+  // Narrow validation reads only: the mesocycle's days/weeks and its slots.
+  const [mesoDays, mesoSlots] = await d.batch([
+    d
+      .select({ id: schema.mesoDays.id, position: schema.mesoDays.position, weeks: schema.mesocycles.weeks })
+      .from(schema.mesocycles)
+      .leftJoin(
+        schema.mesoDays,
+        and(eq(schema.mesoDays.mesoId, schema.mesocycles.id), eq(schema.mesoDays.userEmail, email)),
+      )
+      .where(and(eq(schema.mesocycles.id, mesoId), eq(schema.mesocycles.userEmail, email))),
+    d
+      .select({ dayId: schema.mesoSlots.dayId, muscle: schema.mesoSlots.muscle })
+      .from(schema.mesoSlots)
+      .where(and(eq(schema.mesoSlots.mesoId, mesoId), eq(schema.mesoSlots.userEmail, email))),
+  ]);
+  if (!mesoDays.length) return { error: "no mesocycle with that id" };
+  const weeks = mesoDays[0].weeks;
   const week = Number(input.week);
-  const day = L.days.find((d) => d.position === Number(input.day));
-  if (!day || !(week >= 1 && week <= L.meso.weeks)) return { error: "no such week/day in this mesocycle" };
-  if (!isMuscle(input.muscle) || !L.slots.some((s) => s.dayId === day.id && s.muscle === input.muscle))
+  const day = mesoDays.find((row): row is typeof row & { id: string } => row.id != null && row.position === Number(input.day));
+  if (!day || !(week >= 1 && week <= weeks)) return { error: "no such week/day in this mesocycle" };
+  if (!isMuscle(input.muscle) || !mesoSlots.some((s) => s.dayId === day.id && s.muscle === input.muscle))
     return { error: "that muscle isn't trained on that day" };
   const vals: Partial<Record<FeedbackKey, number | null>> = {};
   for (const k of Object.keys(FEEDBACK_SCALES) as FeedbackKey[]) {
@@ -866,7 +882,7 @@ export async function setFeedbackForUser(
     vals[k] = n;
   }
   if (!Object.keys(vals).length) return { error: "give at least one of soreness, pump, jointPain, workload" };
-  await db(c)
+  await d
     .insert(schema.mesoFeedback)
     .values({ mesoId, dayId: day.id, week, muscle: input.muscle, userEmail: email, ...vals })
     .onConflictDoUpdate({ target: [schema.mesoFeedback.mesoId, schema.mesoFeedback.dayId, schema.mesoFeedback.week, schema.mesoFeedback.muscle], set: vals });
@@ -985,19 +1001,27 @@ export async function uncompleteSessionForUser(c: Env, email: string, mesoId: st
 
 /** Swap a slot's exercise for this and later weeks (logged sets keep theirs). */
 export async function swapExerciseForUser(c: Env, email: string, slotId: string, ref: { exerciseId?: unknown; exerciseName?: unknown }, fromWeek = 1) {
-  const slot = (await db(c).select().from(schema.mesoSlots).where(and(eq(schema.mesoSlots.id, slotId), eq(schema.mesoSlots.userEmail, email))).limit(1))[0];
+  const d = db(c);
+  const slot = (await d.select().from(schema.mesoSlots).where(and(eq(schema.mesoSlots.id, slotId), eq(schema.mesoSlots.userEmail, email))).limit(1))[0];
   if (!slot) return { error: "no slot with that id" };
   const ex = await resolveExercise(c, email, { id: ref.exerciseId, name: ref.exerciseName, muscle: slot.muscle });
   if (!ex) return { error: "no matching exercise in the library" };
-  await db(c).update(schema.mesoSlots).set({ exerciseId: ex.id, exerciseName: ex.name, equipment: ex.equipment, muscle: ex.muscle }).where(eq(schema.mesoSlots.id, slotId));
-  const future = await db(c)
-    .select({ id: schema.mesoSets.id, week: schema.mesoSets.week })
-    .from(schema.mesoSets)
-    .where(and(eq(schema.mesoSets.slotId, slotId), isNull(schema.mesoSets.loggedAt)));
-  const ids = future.filter((s) => s.week >= fromWeek).map((s) => s.id);
+  const [, future] = await Promise.all([
+    d.update(schema.mesoSlots).set({ exerciseId: ex.id, exerciseName: ex.name, equipment: ex.equipment, muscle: ex.muscle }).where(eq(schema.mesoSlots.id, slotId)),
+    d
+      .select({ id: schema.mesoSets.id })
+      .from(schema.mesoSets)
+      .where(and(eq(schema.mesoSets.slotId, slotId), isNull(schema.mesoSets.loggedAt), gte(schema.mesoSets.week, fromWeek))),
+  ]);
+  const ids = future.map((s) => s.id);
   // A new movement starts fresh: drop the old movement's load targets.
-  for (const part of chunk(ids, 90))
-    await db(c).update(schema.mesoSets).set({ exerciseName: ex.name, muscle: ex.muscle, targetWeightLb: null }).where(inArray(schema.mesoSets.id, part));
+  const parts = chunk(ids, 90);
+  if (parts.length) {
+    const updates = parts.map((part) =>
+      d.update(schema.mesoSets).set({ exerciseName: ex.name, muscle: ex.muscle, targetWeightLb: null }).where(inArray(schema.mesoSets.id, part)),
+    );
+    await d.batch(updates as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+  }
   return { ok: true as const, slotId, exercise: ex };
 }
 

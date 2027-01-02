@@ -24,9 +24,10 @@
   "assets": {
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    // Run the Worker before serving static assets so the telemetry→skcal host
-    // redirect (and any future request logic) applies to asset routes too.
-    "run_worker_first": true
+    // Run the Worker only for app entry and dynamic routes (so `/` still handles
+    // legacy-host 301 redirects); hashed `/assets/*`, icons, CSS, and manifest
+    // bypass the Worker entirely.
+    "run_worker_first": ["/", "/api/*", "/mcp", "/.well-known/*", "/sw.js", "/privacy", "/terms", "/delete-account", "/openapi.json"]
   },
   "observability": { "enabled": true },
   // Agentic reminders: the Worker's `scheduled` handler evaluates due

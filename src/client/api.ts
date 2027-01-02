@@ -49,33 +49,70 @@ export async function rawFetch(url: string, init?: RequestInit): Promise<Respons
   return r;
 }
 
+// Standard JSON requests time out so a hung socket can't freeze the UI. Slow
+// AI routes and the streaming agent endpoint manage their own lifetimes.
+const REQUEST_TIMEOUT_MS = 15_000;
+const NO_TIMEOUT_PATHS = ["/api/agent/stream", "/api/nutrition/analyze", "/api/nutrition/describe"];
+
+function withRequestSignal<T>(
+  url: string,
+  signal: AbortSignal | undefined,
+  run: (signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  if (NO_TIMEOUT_PATHS.some((path) => url.startsWith(path))) return run(signal);
+  const controller = new AbortController();
+  let onAbort: (() => void) | undefined;
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else {
+      onAbort = () => controller.abort(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    const err = new Error(`Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s: ${url}`);
+    err.name = "TimeoutError";
+    controller.abort(err);
+  }, REQUEST_TIMEOUT_MS);
+  return run(controller.signal).finally(() => {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
+
 async function jget<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const r = await rawFetch(url, signal ? { signal } : undefined);
-  if (!r.ok) throw new ApiError(`GET ${url} → ${r.status}`, r.status);
-  return r.json() as Promise<T>;
+  return withRequestSignal(url, signal, async (s) => {
+    const r = await rawFetch(url, { signal: s });
+    if (!r.ok) throw new ApiError(`GET ${url} → ${r.status}`, r.status);
+    return r.json() as Promise<T>;
+  });
 }
 
 async function jsend(url: string, method: string, body: unknown, signal?: AbortSignal): Promise<void> {
-  const r = await rawFetch(url, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
+  return withRequestSignal(url, signal, async (s) => {
+    const r = await rawFetch(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: s,
+    });
+    if (!r.ok) throw new ApiError(`${method} ${url} → ${r.status}`, r.status);
   });
-  if (!r.ok) throw new ApiError(`${method} ${url} → ${r.status}`, r.status);
 }
 
 // JSON request that surfaces the server's { error } message on failure.
 async function jcall<T>(url: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const r = await rawFetch(url, {
-    method,
-    headers: body !== undefined ? { "content-type": "application/json" } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
+  return withRequestSignal(url, signal, async (s) => {
+    const r = await rawFetch(url, {
+      method,
+      headers: body !== undefined ? { "content-type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: s,
+    });
+    const data = (await r.json().catch(() => ({}))) as T & { error?: string };
+    if (!r.ok) throw new ApiError(data.error ?? `${method} ${url} → ${r.status}`, r.status);
+    return data;
   });
-  const data = (await r.json().catch(() => ({}))) as T & { error?: string };
-  if (!r.ok) throw new ApiError(data.error ?? `${method} ${url} → ${r.status}`, r.status);
-  return data;
 }
 
 export type PhaseInput = {

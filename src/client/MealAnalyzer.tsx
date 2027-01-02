@@ -1,9 +1,55 @@
 import { useEffect, useRef, useState } from "react";
+import type { DashboardData, NutritionDay } from "../shared/types";
 import { api, todayLocal } from "./api";
-import type { MealAnalysis } from "./api";
+import type { Meal, MealAnalysis } from "./api";
+import { CACHE_KEYS, mutateCache } from "./cache";
 import { compressImage } from "./image";
 
 type Photo = { blob: Blob; preview: string };
+
+// Patch the day's food log and nutrition totals in the same frame the AI
+// result arrives, so the user sees the meal before the background revalidation.
+function applyOptimisticLog(date: string, result: MealAnalysis) {
+  const items = Array.isArray(result.items) ? result.items : null;
+  const addedKcal =
+    typeof result.totalKcal === "number" ? result.totalKcal : items ? items.reduce((s, i) => s + i.kcal, 0) : null;
+  const addedProtein =
+    typeof result.totalProteinG === "number"
+      ? result.totalProteinG
+      : items
+        ? items.reduce((s, i) => s + i.proteinG, 0)
+        : null;
+
+  if (items && typeof result.mealId === "string" && result.mealId) {
+    const mealId = result.mealId;
+    mutateCache<Meal[]>(CACHE_KEYS.meals(date), (prev) => {
+      if (!prev || prev.some((m) => m.id === mealId)) return prev;
+      const tempBase = -Date.now();
+      const meal: Meal = {
+        id: mealId,
+        note: result.note ?? null,
+        createdAt: Date.now(),
+        photoKeys: Array.isArray(result.photoKeys) ? result.photoKeys : [],
+        items: items.map((it, i) => ({ ...it, id: tempBase - i })),
+      };
+      return [meal, ...prev];
+    });
+  }
+
+  if (addedKcal == null || addedProtein == null) return;
+  mutateCache<DashboardData>(CACHE_KEYS.dashboard(date), (prev) => {
+    if (!prev) return prev;
+    const n = prev.nutritionToday;
+    const nutritionToday: NutritionDay = {
+      date: n?.date ?? date,
+      kcal: (n?.kcal ?? 0) + addedKcal,
+      proteinG: Math.round(((n?.proteinG ?? 0) + addedProtein) * 10) / 10,
+      hitProtein: n?.hitProtein ?? null,
+      adherence: n?.adherence ?? null,
+    };
+    return { ...prev, nutritionToday };
+  });
+}
 
 export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
   const [photos, setPhotos] = useState<Photo[]>([]);
@@ -85,11 +131,14 @@ export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
     setErr(null);
   }
 
-  async function run(fn: () => Promise<MealAnalysis>) {
+  async function run(fn: (date: string) => Promise<MealAnalysis>) {
     setBusy(true);
     setErr(null);
+    const date = todayLocal();
     try {
-      setResult(await fn());
+      const res = await fn(date);
+      setResult(res);
+      applyOptimisticLog(date, res);
       onLogged();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -166,12 +215,12 @@ export function MealAnalyzer({ onLogged }: { onLogged: () => void }) {
       <button
         className="btn"
         onClick={() =>
-          run(async () => {
+          run(async (date) => {
             const text = description.trim();
             if (hasPhotos) {
-              return api.analyzeMeal(todayLocal(), photos.map((p) => p.blob), text);
+              return api.analyzeMeal(date, photos.map((p) => p.blob), text);
             }
-            return api.describeMeal(todayLocal(), text);
+            return api.describeMeal(date, text);
           })
         }
         disabled={busy || compressing || (!hasPhotos && !hasText)}

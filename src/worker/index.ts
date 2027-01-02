@@ -5,6 +5,7 @@ import { summarizeWeightHistory } from "./weight-history";
 import { buildUserQuery, buildUserWrite, USER_SQL_MAX_ROWS, USER_SQL_SCHEMA, USER_SQL_WRITE_RULES } from "./user-sql";
 import { aiCreate, aiStream, type AiContentPart, type AiImagePart, type AiMessage, type AiTool } from "./ai";
 import { and, asc, desc, eq, gte, inArray, like, lt, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPTransport } from "@hono/mcp";
 import { z } from "zod";
@@ -12,7 +13,7 @@ import * as schema from "../db/schema";
 import { isValidTimeZone, localDayInTz, localTimeLineInTz, nextFireAt, offsetMinutesToTz, parseDays, zonedTimeToUtc } from "./reminders";
 import { getAuth, SMS_ONLY_MESSAGE, smsAllowed, twilioVerify } from "./auth";
 import { jsonResponse, trainingRoutes } from "./training-routes";
-import { endPhaseForUser, listPhasesForUser, phaseLine, startPhaseForUser, updatePhaseForUser } from "./phases";
+import { endPhaseForUser, estimateTdee, listPhasesForUser, phaseLine, phaseProgress, startPhaseForUser, updatePhaseForUser, type PhaseOut } from "./phases";
 import {
   addDayForUser,
   addSetForUser,
@@ -55,8 +56,9 @@ import { oAuthDiscoveryMetadata, oAuthProtectedResourceMetadata } from "better-a
 import type { DashboardData, Targets } from "../shared/types";
 import { lbToKg, inToCm, MEASUREMENT_SITES, API_SCOPES } from "../shared/types";
 // Generated from the @openapi JSDoc comments by scripts/gen-openapi.mjs
-// (runs as the build's prebuild step). Served verbatim at /openapi.json.
-import openapiDoc from "./openapi.gen.json";
+// (runs as the build's prebuild step). Served verbatim at /openapi.json and
+// lazy-loaded there so normal API isolates don't parse the 145 KB JSON at boot.
+let openapiDocCache: Record<string, unknown> | null = null;
 
 type Bindings = {
   ASSETS: Fetcher;
@@ -1224,16 +1226,12 @@ app.patch("/api/weight/:id", async (c) => {
   if (!Number.isFinite(id)) return c.json({ error: "bad id" }, 400);
   const b = await c.req.json<{ note?: string | null }>();
   const note = b.note ? String(b.note).slice(0, 500) : null;
-  const rows = await db(c)
-    .select()
-    .from(schema.weightReadings)
-    .where(and(eq(schema.weightReadings.id, id), eq(schema.weightReadings.userEmail, email)))
-    .limit(1);
-  if (!rows.length) return c.json({ error: "not found" }, 404);
-  await db(c)
+  const updated = await db(c)
     .update(schema.weightReadings)
     .set({ note })
-    .where(and(eq(schema.weightReadings.id, id), eq(schema.weightReadings.userEmail, email)));
+    .where(and(eq(schema.weightReadings.id, id), eq(schema.weightReadings.userEmail, email)))
+    .returning({ id: schema.weightReadings.id });
+  if (!updated.length) return c.json({ error: "not found" }, 404);
   return c.json({ ok: true });
 });
 
@@ -1377,6 +1375,10 @@ app.put("/api/nutrition", async (c) => {
 // defaults). Writes use upserts so a GET never mutates D1.
 async function getTargets(c: { env: Bindings }, email: string): Promise<Targets & { id: number }> {
   const existing = (await db(c).select().from(schema.targets).where(eq(schema.targets.userEmail, email)).limit(1))[0];
+  return targetsOut(existing);
+}
+
+function targetsOut(existing: typeof schema.targets.$inferSelect | undefined): Targets & { id: number } {
   if (existing) {
     return {
       id: existing.id,
@@ -1412,12 +1414,15 @@ async function setActivityMemory(
   email: string,
   activity: string,
 ): Promise<void> {
-  await db(c)
-    .delete(schema.agentMemories)
-    .where(and(eq(schema.agentMemories.userEmail, email), like(schema.agentMemories.content, "Activity level%")));
-  await db(c)
-    .insert(schema.agentMemories)
-    .values({ id: crypto.randomUUID(), userEmail: email, content: `Activity level: ${activity}` });
+  const d = db(c);
+  await d.batch([
+    d
+      .delete(schema.agentMemories)
+      .where(and(eq(schema.agentMemories.userEmail, email), like(schema.agentMemories.content, "Activity level%"))),
+    d
+      .insert(schema.agentMemories)
+      .values({ id: crypto.randomUUID(), userEmail: email, content: `Activity level: ${activity}` }),
+  ]);
 }
 
 /**
@@ -1553,17 +1558,32 @@ app.put("/api/settings", async (c) => {
   const email = c.get("email");
   const b = await c.req.json<{ mode?: unknown; onboarded?: unknown }>().catch(() => ({}) as { mode?: unknown; onboarded?: unknown });
   if (b.onboarded !== undefined && b.onboarded !== true) return c.json({ error: "onboarded can only be set to true" }, 400);
+  const d = db(c);
+  const now = new Date();
+  const writes: BatchItem<"sqlite">[] = [];
   if (b.mode !== undefined) {
     if (!schema.APP_MODES.includes(b.mode as schema.AppMode)) {
       return c.json({ error: `mode must be one of ${schema.APP_MODES.join(", ")}` }, 400);
     }
     const mode = b.mode as schema.AppMode;
-    await db(c)
-      .insert(schema.userSettings)
-      .values({ userEmail: email, mode, updatedAt: new Date() })
-      .onConflictDoUpdate({ target: schema.userSettings.userEmail, set: { mode, updatedAt: new Date() } });
+    const set = { mode, updatedAt: now };
+    writes.push(
+      d
+        .insert(schema.userSettings)
+        .values({ userEmail: email, ...set })
+        .onConflictDoUpdate({ target: schema.userSettings.userEmail, set }),
+    );
   }
-  if (b.onboarded === true) await markOnboarded(c, email);
+  if (b.onboarded === true) {
+    const set = { onboardedAt: now, updatedAt: now };
+    writes.push(
+      d
+        .insert(schema.userSettings)
+        .values({ userEmail: email, ...set })
+        .onConflictDoUpdate({ target: schema.userSettings.userEmail, set }),
+    );
+  }
+  if (writes.length) await d.batch(writes as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   return c.json(await getSettingsFor(c, email));
 });
 
@@ -1641,51 +1661,67 @@ app.get("/api/dashboard", async (c) => {
   const wantSettings = include.has("settings");
   const wantUser = include.has("user");
 
-  const weightRowsPromise: Promise<(typeof schema.weightReadings.$inferSelect)[]> = Promise.resolve(
-    db(c)
+  const d = db(c);
+  const stmts: BatchItem<"sqlite">[] = [];
+  const add = (stmt: BatchItem<"sqlite">) => {
+    stmts.push(stmt);
+    return stmts.length - 1;
+  };
+
+  // Every independent Drizzle SELECT below rides one D1 batch (one HTTP
+  // subrequest); only the raw-SQL measurements query runs alongside it.
+  const weightIdx = add(
+    d
       .select()
       .from(schema.weightReadings)
       .where(and(eq(schema.weightReadings.userEmail, email), lt(schema.weightReadings.ts, cutoff)))
       .orderBy(desc(schema.weightReadings.ts), desc(schema.weightReadings.id))
       .limit(120),
   );
-  // Reuse the rows we already fetch for the trend/weights in phase progress,
-  // mapped ascending by time; listPhasesForUser only uses them when they reach
-  // back past the earliest phase start.
-  const prefetchedWeightsPromise = weightRowsPromise.then((rows) =>
-    rows.map((r) => ({ t: r.ts.getTime(), kg: r.weightKg })).reverse(),
+  const nutritionIdx = add(
+    d
+      .select()
+      .from(schema.nutritionDays)
+      .where(and(eq(schema.nutritionDays.userEmail, email), eq(schema.nutritionDays.date, today)))
+      .limit(1),
   );
-  const measurementsPromise = latestMeasurementsForUser(c, email, cutoff.getTime());
-  const nutritionPromise = db(c)
-    .select()
-    .from(schema.nutritionDays)
-    .where(and(eq(schema.nutritionDays.userEmail, email), eq(schema.nutritionDays.date, today)))
-    .limit(1);
-  const targetsPromise = getTargets(c, email);
-  const phasesPromise = listPhasesForUser(c, email, today, prefetchedWeightsPromise);
-  const mealsPromise = wantMeals
-    ? Promise.all([
-        db(c)
-          .select()
-          .from(schema.meals)
-          .where(and(eq(schema.meals.userEmail, email), eq(schema.meals.date, today)))
-          .orderBy(desc(schema.meals.createdAt)),
-        db(c)
-          .select()
-          .from(schema.nutritionItems)
-          .where(and(eq(schema.nutritionItems.userEmail, email), eq(schema.nutritionItems.date, today))),
-      ]).then(([mealRows, itemRows]) =>
-        mealRows.map((m) => ({
-          id: m.id,
-          note: m.note,
-          createdAt: m.createdAt.getTime(),
-          photoKeys: m.photoKeys ? (JSON.parse(m.photoKeys) as string[]) : [],
-          items: itemRows.filter((i) => i.mealId === m.id).map((i) => ({ id: i.id, name: i.name, kcal: i.kcal, proteinG: i.proteinG })),
-        })),
-      )
-    : Promise.resolve(null);
-  const workoutsPromise = wantWorkouts
-    ? db(c)
+  const targetsIdx = add(d.select().from(schema.targets).where(eq(schema.targets.userEmail, email)).limit(1));
+  const phasesIdx = add(
+    d
+      .select()
+      .from(schema.phases)
+      .where(eq(schema.phases.userEmail, email))
+      .orderBy(desc(schema.phases.startDate)),
+  );
+  const phaseSinceMs = Date.parse(`${today}T00:00:00Z`) - 28 * DAY_MS;
+  const phaseSince = new Date(phaseSinceMs).toISOString().slice(0, 10);
+  const intakeIdx = add(
+    d
+      .select({ date: schema.nutritionDays.date, kcal: schema.nutritionDays.kcal })
+      .from(schema.nutritionDays)
+      .where(and(eq(schema.nutritionDays.userEmail, email), gte(schema.nutritionDays.date, phaseSince))),
+  );
+  let mealsIdx = -1;
+  let itemsIdx = -1;
+  if (wantMeals) {
+    mealsIdx = add(
+      d
+        .select()
+        .from(schema.meals)
+        .where(and(eq(schema.meals.userEmail, email), eq(schema.meals.date, today)))
+        .orderBy(desc(schema.meals.createdAt)),
+    );
+    itemsIdx = add(
+      d
+        .select()
+        .from(schema.nutritionItems)
+        .where(and(eq(schema.nutritionItems.userEmail, email), eq(schema.nutritionItems.date, today))),
+    );
+  }
+  let workoutsIdx = -1;
+  if (wantWorkouts) {
+    workoutsIdx = add(
+      d
         .select()
         .from(schema.workouts)
         .where(
@@ -1695,30 +1731,121 @@ app.get("/api/dashboard", async (c) => {
             lt(schema.workouts.startedAt, new Date((Number.isFinite(parsed) ? parsed : Date.now()) + DAY_MS + tzMin * 60_000)),
           ),
         )
-        .orderBy(desc(schema.workouts.startedAt), desc(schema.workouts.createdAt))
-    : Promise.resolve(null);
-  const remindersPromise = wantReminders ? listRemindersForUser(c, email) : Promise.resolve(null);
-  const settingsPromise = wantSettings ? getSettingsFor(c, email) : Promise.resolve(null);
-  const userPromise = wantUser
-    ? db(c)
-        .select({ email: schema.user.email, image: schema.user.image })
-        .from(schema.user)
-        .where(eq(schema.user.email, email))
-        .limit(1)
-    : Promise.resolve(null);
+        .orderBy(desc(schema.workouts.startedAt), desc(schema.workouts.createdAt)),
+    );
+  }
+  let remindersIdx = -1;
+  let phonesIdx = -1;
+  if (wantReminders) {
+    remindersIdx = add(
+      d
+        .select()
+        .from(schema.reminders)
+        .where(eq(schema.reminders.userEmail, email))
+        .orderBy(desc(schema.reminders.createdAt)),
+    );
+    phonesIdx = add(
+      d
+        .select({ value: schema.linkedChannels.value, verifiedAt: schema.linkedChannels.verifiedAt })
+        .from(schema.linkedChannels)
+        .where(and(eq(schema.linkedChannels.userEmail, email), eq(schema.linkedChannels.kind, "phone")))
+        .orderBy(desc(schema.linkedChannels.createdAt)),
+    );
+  }
+  const settingsIdx = wantSettings
+    ? add(d.select().from(schema.userSettings).where(eq(schema.userSettings.userEmail, email)).limit(1))
+    : -1;
+  const userIdx = wantUser
+    ? add(
+        d
+          .select({ email: schema.user.email, image: schema.user.image })
+          .from(schema.user)
+          .where(eq(schema.user.email, email))
+          .limit(1),
+      )
+    : -1;
 
-  const [weightRows, mRows, nutToday, targets, phases, meals, workoutRows, reminders, settings, userRows] = await Promise.all([
-    weightRowsPromise,
-    measurementsPromise,
-    nutritionPromise,
-    targetsPromise,
-    phasesPromise,
-    mealsPromise,
-    workoutsPromise,
-    remindersPromise,
-    settingsPromise,
-    userPromise,
+  const [mRows, batchRows] = await Promise.all([
+    latestMeasurementsForUser(c, email, cutoff.getTime()),
+    d.batch(stmts as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]),
   ]);
+  const br = batchRows as unknown as unknown[][];
+  const weightRows = br[weightIdx] as (typeof schema.weightReadings.$inferSelect)[];
+  const nutToday = br[nutritionIdx] as (typeof schema.nutritionDays.$inferSelect)[];
+  const targets = targetsOut((br[targetsIdx] as (typeof schema.targets.$inferSelect)[])[0]);
+
+  // Phase progress uses the weights already fetched above when they reach back
+  // far enough; otherwise fall back to one full scan for older phases.
+  const phaseRows = br[phasesIdx] as (typeof schema.phases.$inferSelect)[];
+  const intakeRows = br[intakeIdx] as { date: string; kcal: number | null }[];
+  const prefetchedWeights = weightRows.map((r) => ({ t: r.ts.getTime(), kg: r.weightKg })).reverse();
+  const earliestStartMs = phaseRows.reduce<number | null>((min, p) => {
+    const ms = Date.parse(`${p.startDate}T00:00:00Z`);
+    return min == null || ms < min ? ms : min;
+  }, null);
+  const scanSinceMs = earliestStartMs != null ? Math.min(phaseSinceMs, earliestStartMs) : phaseSinceMs;
+  let phaseWeights = prefetchedWeights;
+  if (!(prefetchedWeights.length < 120 || prefetchedWeights[0].t <= scanSinceMs)) {
+    const rows = await d
+      .select({ ts: schema.weightReadings.ts, kg: schema.weightReadings.weightKg })
+      .from(schema.weightReadings)
+      .where(and(eq(schema.weightReadings.userEmail, email), gte(schema.weightReadings.ts, new Date(scanSinceMs))))
+      .orderBy(asc(schema.weightReadings.ts));
+    phaseWeights = rows.map((r) => ({ t: r.ts.getTime(), kg: r.kg }));
+  }
+  const phases: PhaseOut[] = phaseRows.map((p) => ({
+    id: p.id,
+    kind: p.kind,
+    startDate: p.startDate,
+    plannedEndDate: p.plannedEndDate,
+    endedDate: p.endedDate,
+    active: p.endedDate == null,
+    startWeightLb: p.startWeightKg != null ? Math.round(p.startWeightKg * LB_PER_KG * 10) / 10 : null,
+    goalWeightLb: p.goalWeightKg != null ? Math.round(p.goalWeightKg * LB_PER_KG * 10) / 10 : null,
+    ratePctPerWeek: p.ratePctPerWeek,
+    dailyKcalTarget: p.dailyKcalTarget,
+    proteinTargetG: p.proteinTargetG,
+    note: p.note,
+    progress: phaseProgress(p, phaseWeights, today),
+  }));
+  const phaseState = {
+    active: phases.find((p) => p.active) ?? null,
+    phases,
+    maintenance: estimateTdee(
+      intakeRows.filter((r) => r.date < today),
+      phaseWeights.filter((w) => w.t >= phaseSinceMs),
+    ),
+  };
+
+  const meals = wantMeals
+    ? (() => {
+        const mealRows = br[mealsIdx] as (typeof schema.meals.$inferSelect)[];
+        const itemRows = br[itemsIdx] as (typeof schema.nutritionItems.$inferSelect)[];
+        return mealRows.map((m) => ({
+          id: m.id,
+          note: m.note,
+          createdAt: m.createdAt.getTime(),
+          photoKeys: m.photoKeys ? (JSON.parse(m.photoKeys) as string[]) : [],
+          items: itemRows.filter((i) => i.mealId === m.id).map((i) => ({ id: i.id, name: i.name, kcal: i.kcal, proteinG: i.proteinG })),
+        }));
+      })()
+    : null;
+  const workoutRows = wantWorkouts ? (br[workoutsIdx] as (typeof schema.workouts.$inferSelect)[]) : null;
+  const reminders = wantReminders
+    ? (() => {
+        const rows = br[remindersIdx] as (typeof schema.reminders.$inferSelect)[];
+        const phones = br[phonesIdx] as { value: string; verifiedAt: Date | null }[];
+        const phone = phones.find((p) => p.verifiedAt)?.value ?? null;
+        return { reminders: rows.map(reminderOut), phoneLinked: !!phone };
+      })()
+    : null;
+  const settings = wantSettings
+    ? (() => {
+        const row = (br[settingsIdx] as (typeof schema.userSettings.$inferSelect)[])[0];
+        return { mode: (row?.mode ?? "full") as schema.AppMode, onboarded: row?.onboardedAt != null };
+      })()
+    : null;
+  const userRows = wantUser ? (br[userIdx] as { email: string; image: string | null }[]) : null;
   const trend = weightRows.map((r) => ({ ts: r.ts.getTime(), kg: r.weightKg })).reverse();
   const latest = weightRows[0] ?? null;
   const weekCut = cutoff.getTime() - 7 * DAY_MS;
@@ -1740,7 +1867,7 @@ app.get("/api/dashboard", async (c) => {
     measurementsLatest,
     shoulderToWaist,
     nutritionToday: nutToday[0] ?? null,
-    phase: phases.active,
+    phase: phaseState.active,
   };
   if (wantMeals) data.meals = meals ?? [];
   if (wantWorkouts) data.workouts = (workoutRows ?? []).map(workoutOut);
@@ -2355,10 +2482,12 @@ async function deleteMealForUser(c: EnvCtx, email: string, id: string): Promise<
 }
 
 async function deleteFoodItemForUser(c: EnvCtx, email: string, id: number): Promise<boolean> {
-  const rows = await db(c).select().from(schema.nutritionItems).where(and(eq(schema.nutritionItems.id, id), eq(schema.nutritionItems.userEmail, email))).limit(1);
-  if (!rows.length) return false;
-  await db(c).delete(schema.nutritionItems).where(and(eq(schema.nutritionItems.id, id), eq(schema.nutritionItems.userEmail, email)));
-  await recomputeDay(c, email, rows[0].date);
+  const deleted = await db(c)
+    .delete(schema.nutritionItems)
+    .where(and(eq(schema.nutritionItems.id, id), eq(schema.nutritionItems.userEmail, email)))
+    .returning({ date: schema.nutritionItems.date });
+  if (!deleted.length) return false;
+  await recomputeDay(c, email, deleted[0].date);
   return true;
 }
 
@@ -2711,13 +2840,11 @@ app.get("/api/workouts", async (c) => {
 app.delete("/api/workouts/:id", async (c) => {
   const email = c.get("email");
   const id = c.req.param("id");
-  const owned = await db(c)
-    .select({ id: schema.workouts.id })
-    .from(schema.workouts)
+  const deleted = await db(c)
+    .delete(schema.workouts)
     .where(and(eq(schema.workouts.id, id), eq(schema.workouts.userEmail, email)))
-    .limit(1);
-  if (!owned.length) return c.json({ error: "not found" }, 404);
-  await db(c).delete(schema.workouts).where(and(eq(schema.workouts.id, id), eq(schema.workouts.userEmail, email)));
+    .returning({ id: schema.workouts.id });
+  if (!deleted.length) return c.json({ error: "not found" }, 404);
   return c.json({ ok: true });
 });
 
@@ -4062,12 +4189,25 @@ async function executeCoachTool(
     if (!(kcal >= 800 && kcal <= 6000)) return { error: "daily_kcal must be 800-6000" };
     if (!(protein >= 30 && protein <= 400)) return { error: "protein_g must be 30-400" };
     const set = { dailyKcalTarget: Math.round(kcal), proteinTargetG: Math.round(protein) };
-    await db(c)
-      .insert(schema.targets)
-      .values({ userEmail: email, ...set })
-      .onConflictDoUpdate({ target: schema.targets.userEmail, set });
     const activity = typeof input.activity === "string" ? input.activity.trim().slice(0, 200) : "";
-    if (activity) await setActivityMemory(c, email, activity);
+    const d = db(c);
+    const writes: BatchItem<"sqlite">[] = [
+      d
+        .insert(schema.targets)
+        .values({ userEmail: email, ...set })
+        .onConflictDoUpdate({ target: schema.targets.userEmail, set }),
+    ];
+    if (activity) {
+      writes.push(
+        d
+          .delete(schema.agentMemories)
+          .where(and(eq(schema.agentMemories.userEmail, email), like(schema.agentMemories.content, "Activity level%"))),
+        d
+          .insert(schema.agentMemories)
+          .values({ id: crypto.randomUUID(), userEmail: email, content: `Activity level: ${activity}` }),
+      );
+    }
+    await d.batch(writes as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
     return { ok: true, ...set };
   }
 
@@ -4084,11 +4224,12 @@ async function executeCoachTool(
   if (name === "forget_memory") {
     const prefix = String(input.idPrefix ?? "").trim();
     if (prefix.length < 4) return { error: "idPrefix too short" };
-    const rows = await listMemories(c, email);
-    const hit = rows.find((m) => m.id.startsWith(prefix));
-    if (!hit) return { error: "no memory with that id" };
-    await db(c).delete(schema.agentMemories).where(eq(schema.agentMemories.id, hit.id));
-    return { ok: true, forgot: hit.content };
+    const deleted = await db(c)
+      .delete(schema.agentMemories)
+      .where(and(eq(schema.agentMemories.userEmail, email), sql`${schema.agentMemories.id} LIKE ${prefix} || '%'`))
+      .returning({ content: schema.agentMemories.content });
+    if (!deleted.length) return { error: "no memory with that id" };
+    return { ok: true, forgot: deleted[0].content };
   }
 
   if (name === "set_reminder") {
@@ -4603,26 +4744,27 @@ app.post("/api/agent/memories", async (c) => {
   if (existing.some((m) => m.content.toLowerCase() === content.toLowerCase())) {
     return c.json({ ok: true, duplicate: true });
   }
+  const d = db(c);
+  const id = crypto.randomUUID();
+  const writes: BatchItem<"sqlite">[] = [];
   if (existing.length >= MAX_MEMORIES) {
     // Drop the oldest to stay under the cap.
     const oldest = existing[existing.length - 1];
-    await db(c).delete(schema.agentMemories).where(eq(schema.agentMemories.id, oldest.id));
+    writes.push(d.delete(schema.agentMemories).where(eq(schema.agentMemories.id, oldest.id)));
   }
-  const id = crypto.randomUUID();
-  await db(c).insert(schema.agentMemories).values({ id, userEmail: email, content });
+  writes.push(d.insert(schema.agentMemories).values({ id, userEmail: email, content }));
+  await d.batch(writes as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   return c.json({ id, content });
 });
 
 app.delete("/api/agent/memories/:id", async (c) => {
   const email = c.get("email");
   const id = c.req.param("id");
-  const owned = await db(c)
-    .select({ id: schema.agentMemories.id })
-    .from(schema.agentMemories)
+  const deleted = await db(c)
+    .delete(schema.agentMemories)
     .where(and(eq(schema.agentMemories.id, id), eq(schema.agentMemories.userEmail, email)))
-    .limit(1);
-  if (!owned.length) return c.json({ error: "not found" }, 404);
-  await db(c).delete(schema.agentMemories).where(eq(schema.agentMemories.id, id));
+    .returning({ id: schema.agentMemories.id });
+  if (!deleted.length) return c.json({ error: "not found" }, 404);
   return c.json({ ok: true });
 });
 
@@ -4801,14 +4943,11 @@ async function updateReminderForUser(
 }
 
 async function deleteReminderForUser(c: EnvCtx, email: string, id: string): Promise<boolean> {
-  const owned = await db(c)
-    .select({ id: schema.reminders.id })
-    .from(schema.reminders)
+  const deleted = await db(c)
+    .delete(schema.reminders)
     .where(and(eq(schema.reminders.id, id), eq(schema.reminders.userEmail, email)))
-    .limit(1);
-  if (!owned.length) return false;
-  await db(c).delete(schema.reminders).where(eq(schema.reminders.id, id));
-  return true;
+    .returning({ id: schema.reminders.id });
+  return deleted.length > 0;
 }
 
 // Goal phases + mesocycle training (routes in ./training-routes).
@@ -5129,9 +5268,13 @@ app.delete("/api/agent/conversations/:id", async (c) => {
  *               additionalProperties: true
  *               example: { openapi: "3.1.0", info: { title: skcal, version: "1.0.0" }, paths: {} }
  */
-app.get("/openapi.json", (c) =>
-  c.json(openapiDoc as Record<string, unknown>, 200, { "cache-control": "public, max-age=300" }),
-);
+app.get("/openapi.json", async (c) => {
+  if (!openapiDocCache) {
+    const mod = await import("./openapi.gen.json");
+    openapiDocCache = mod.default as Record<string, unknown>;
+  }
+  return c.json(openapiDocCache, 200, { "cache-control": "public, max-age=300" });
+});
 
 // (The Cloudflare Access `/cli-auth` bounce was removed with the Access swap to
 // Better Auth. The CLI login rebuild lands in a later pass; the CLI package is
@@ -5249,13 +5392,11 @@ app.post("/api/keys", async (c) => {
 app.delete("/api/keys/:id", async (c) => {
   const email = c.get("email");
   const id = c.req.param("id");
-  const owned = await db(c)
-    .select({ id: schema.apiKeys.id })
-    .from(schema.apiKeys)
+  const deleted = await db(c)
+    .delete(schema.apiKeys)
     .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userEmail, email)))
-    .limit(1);
-  if (!owned.length) return c.json({ error: "not found" }, 404);
-  await db(c).delete(schema.apiKeys).where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userEmail, email)));
+    .returning({ id: schema.apiKeys.id });
+  if (!deleted.length) return c.json({ error: "not found" }, 404);
   return c.json({ ok: true });
 });
 
@@ -5807,68 +5948,77 @@ app.post("/api/onboard/signup", async (c) => {
   const phone = normalizePhone(b.phone ?? "");
   if (!phone) return c.json({ error: "invalid phone" }, 400);
 
+  const d = db(c);
   const existing = (
-    await db(c)
+    await d
       .select()
       .from(schema.linkedChannels)
       .where(and(eq(schema.linkedChannels.kind, "phone"), eq(schema.linkedChannels.value, phone)))
       .limit(1)
   )[0];
+  const writes: BatchItem<"sqlite">[] = [];
   let email: string;
   let created = false;
+  const now = new Date();
   if (existing?.verifiedAt) {
     email = existing.userEmail;
   } else {
     email = `${phone.replace(/\D/g, "")}@phone.skcal.fit`;
-    const userRow = (await db(c).select().from(schema.user).where(eq(schema.user.email, email)).limit(1))[0];
+    const userRow = (await d.select().from(schema.user).where(eq(schema.user.email, email)).limit(1))[0];
     if (!userRow) {
-      await db(c).insert(schema.user).values({
-        id: crypto.randomUUID(),
-        name: phone,
-        email,
-        emailVerified: false,
-        phoneNumber: phone,
-        phoneNumberVerified: true,
-      });
+      writes.push(
+        d.insert(schema.user).values({
+          id: crypto.randomUUID(),
+          name: phone,
+          email,
+          emailVerified: false,
+          phoneNumber: phone,
+          phoneNumberVerified: true,
+        }),
+      );
       created = true;
     }
     if (existing) {
-      await db(c)
-        .update(schema.linkedChannels)
-        .set({ userEmail: email, verifiedAt: new Date() })
-        .where(eq(schema.linkedChannels.id, existing.id));
+      writes.push(
+        d
+          .update(schema.linkedChannels)
+          .set({ userEmail: email, verifiedAt: now })
+          .where(eq(schema.linkedChannels.id, existing.id)),
+      );
     } else {
-      await db(c).insert(schema.linkedChannels).values({
-        id: crypto.randomUUID(),
-        userEmail: email,
-        kind: "phone",
-        value: phone,
-        verifiedAt: new Date(),
-      });
+      writes.push(
+        d.insert(schema.linkedChannels).values({
+          id: crypto.randomUUID(),
+          userEmail: email,
+          kind: "phone",
+          value: phone,
+          verifiedAt: now,
+        }),
+      );
     }
   }
 
+  const targetFields: Partial<typeof schema.targets.$inferInsert> = {};
   const weightLb = Number(b.weightLb);
   if (weightLb >= 30 && weightLb <= 700) {
-    await db(c).insert(schema.weightReadings).values({ userEmail: email, weightKg: lbToKg(weightLb), source: "manual", note: "starting weight (onboarding)" });
-    await db(c)
-      .insert(schema.targets)
-      .values({ userEmail: email, startWeightKg: lbToKg(weightLb), startDate: new Date() })
-      .onConflictDoUpdate({ target: schema.targets.userEmail, set: { startWeightKg: lbToKg(weightLb), startDate: new Date() } });
+    writes.push(
+      d.insert(schema.weightReadings).values({ userEmail: email, weightKg: lbToKg(weightLb), source: "manual", note: "starting weight (onboarding)" }),
+    );
+    targetFields.startWeightKg = lbToKg(weightLb);
+    targetFields.startDate = now;
   }
   const heightIn = Number(b.heightIn);
-  if (heightIn >= 36 && heightIn <= 96) {
-    await db(c)
-      .insert(schema.targets)
-      .values({ userEmail: email, heightCm: inToCm(heightIn) })
-      .onConflictDoUpdate({ target: schema.targets.userEmail, set: { heightCm: inToCm(heightIn) } });
+  if (heightIn >= 36 && heightIn <= 96) targetFields.heightCm = inToCm(heightIn);
+  if (b.sex === "male" || b.sex === "female" || b.sex === "other") targetFields.sex = b.sex;
+  if (Object.keys(targetFields).length) {
+    writes.push(
+      d
+        .insert(schema.targets)
+        .values({ userEmail: email, ...targetFields })
+        .onConflictDoUpdate({ target: schema.targets.userEmail, set: targetFields }),
+    );
   }
-  if (b.sex === "male" || b.sex === "female" || b.sex === "other") {
-    await db(c)
-      .insert(schema.targets)
-      .values({ userEmail: email, sex: b.sex })
-      .onConflictDoUpdate({ target: schema.targets.userEmail, set: { sex: b.sex } });
-  }
+  if (writes.length) await d.batch(writes as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   return c.json({ ok: true, email, created });
 });
 
@@ -5946,19 +6096,40 @@ app.post("/api/onboard/goal", async (c) => {
   const protein = Number(b.proteinG);
   if (protein >= 30 && protein <= 400) set.proteinTargetG = Math.round(protein);
   // The iMessage interview is this account's onboarding: the apps skip theirs.
-  await markOnboarded(c, email);
+  const d = db(c);
+  const now = new Date();
+  const writes: BatchItem<"sqlite">[] = [];
+  const settingsSet = { onboardedAt: now, updatedAt: now };
+  writes.push(
+    d
+      .insert(schema.userSettings)
+      .values({ userEmail: email, ...settingsSet })
+      .onConflictDoUpdate({ target: schema.userSettings.userEmail, set: settingsSet }),
+  );
   if (Object.keys(set).length) {
-    await db(c)
-      .insert(schema.targets)
-      .values({ userEmail: email, ...set })
-      .onConflictDoUpdate({ target: schema.targets.userEmail, set });
+    writes.push(
+      d
+        .insert(schema.targets)
+        .values({ userEmail: email, ...set })
+        .onConflictDoUpdate({ target: schema.targets.userEmail, set }),
+    );
   }
   const note = typeof b.note === "string" ? b.note.trim().slice(0, 500) : "";
   if (note) {
-    await db(c).insert(schema.agentMemories).values({ id: crypto.randomUUID(), userEmail: email, content: `Goal: ${note}` });
+    writes.push(d.insert(schema.agentMemories).values({ id: crypto.randomUUID(), userEmail: email, content: `Goal: ${note}` }));
   }
   const activity = typeof b.activity === "string" ? b.activity.trim().slice(0, 200) : "";
-  if (activity) await setActivityMemory(c, email, activity);
+  if (activity) {
+    writes.push(
+      d
+        .delete(schema.agentMemories)
+        .where(and(eq(schema.agentMemories.userEmail, email), like(schema.agentMemories.content, "Activity level%"))),
+      d
+        .insert(schema.agentMemories)
+        .values({ id: crypto.randomUUID(), userEmail: email, content: `Activity level: ${activity}` }),
+    );
+  }
+  await d.batch(writes as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   return c.json({ ok: true, email, applied: Object.keys(set), notedGoal: !!note, notedActivity: !!activity });
 });
 
@@ -6157,13 +6328,11 @@ app.post("/api/channels/phone/verify", async (c) => {
 app.delete("/api/channels/:id", async (c) => {
   const email = c.get("email");
   const id = c.req.param("id");
-  const owned = await db(c)
-    .select({ id: schema.linkedChannels.id })
-    .from(schema.linkedChannels)
+  const deleted = await db(c)
+    .delete(schema.linkedChannels)
     .where(and(eq(schema.linkedChannels.id, id), eq(schema.linkedChannels.userEmail, email)))
-    .limit(1);
-  if (!owned.length) return c.json({ error: "not found" }, 404);
-  await db(c).delete(schema.linkedChannels).where(eq(schema.linkedChannels.id, id));
+    .returning({ id: schema.linkedChannels.id });
+  if (!deleted.length) return c.json({ error: "not found" }, 404);
   return c.json({ ok: true });
 });
 
@@ -6216,8 +6385,10 @@ app.post("/api/stripe/webhook", async (c) => {
         .select({ value: schema.linkedChannels.value })
         .from(schema.linkedChannels)
         .where(and(eq(schema.linkedChannels.userEmail, email), eq(schema.linkedChannels.kind, "phone")));
-      for (const ph of phones) {
-        await db(c).insert(schema.textMeRequests).values({ id: crypto.randomUUID(), phone: ph.value, kind: "payment" });
+      if (phones.length) {
+        await db(c)
+          .insert(schema.textMeRequests)
+          .values(phones.map((ph) => ({ id: crypto.randomUUID(), phone: ph.value, kind: "payment" as const })));
       }
     }
   } else if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
@@ -7140,7 +7311,7 @@ async function runReminderTick(env: Bindings): Promise<void> {
     .where(and(eq(schema.reminders.enabled, true), lt(schema.reminders.nextFireAt, now.getTime() + 1)))
     .orderBy(asc(schema.reminders.nextFireAt))
     .limit(20);
-  for (const r of due) {
+  const processOne = async (r: (typeof due)[number]) => {
     // Compute the row's NEXT occurrence up front; every outcome below advances
     // it (or disables the row), so an erroring reminder can never spam. A due
     // one-off has had its shot — it always disables itself.
@@ -7149,32 +7320,38 @@ async function runReminderTick(env: Bindings): Promise<void> {
       : nextFireAt({ hour: r.hour, minute: r.minute, days: r.days, onceDate: null, tz: r.tz }, now);
     const advance: Partial<typeof schema.reminders.$inferInsert> =
       upcoming == null ? { enabled: false } : { nextFireAt: upcoming };
+    const d = db(c);
     try {
       const phone = await verifiedPhoneFor(c, r.userEmail);
       if (!phone) {
         console.log(`reminder ${r.id} (${r.userEmail}): no verified phone, skipping delivery`);
-        await db(c).update(schema.reminders).set(advance).where(eq(schema.reminders.id, r.id));
-        continue;
+        await d.update(schema.reminders).set(advance).where(eq(schema.reminders.id, r.id));
+        return;
       }
       const contextBlock = await reminderContext(c, r, now);
       const decision = await evaluateReminder(env, contextBlock);
       if (decision?.send) {
-        await db(c)
-          .insert(schema.textMeRequests)
-          .values({ id: crypto.randomUUID(), phone, kind: "reminder", message: decision.message });
-        await db(c)
-          .update(schema.reminders)
-          .set({ ...advance, lastSentAt: now.getTime() })
-          .where(eq(schema.reminders.id, r.id));
+        await d.batch([
+          d
+            .insert(schema.textMeRequests)
+            .values({ id: crypto.randomUUID(), phone, kind: "reminder", message: decision.message }),
+          d
+            .update(schema.reminders)
+            .set({ ...advance, lastSentAt: now.getTime() })
+            .where(eq(schema.reminders.id, r.id)),
+        ]);
         console.log(`reminder ${r.id} (${r.userEmail}): sent — ${decision.why}`);
       } else {
-        await db(c).update(schema.reminders).set(advance).where(eq(schema.reminders.id, r.id));
+        await d.update(schema.reminders).set(advance).where(eq(schema.reminders.id, r.id));
         console.log(`reminder ${r.id} (${r.userEmail}): ${decision ? `skipped — ${decision.why}` : "evaluation unavailable, skipped"}`);
       }
     } catch (e) {
       console.error(`reminder ${r.id} tick failed:`, e);
-      await db(c).update(schema.reminders).set(advance).where(eq(schema.reminders.id, r.id)).catch(() => {});
+      await d.update(schema.reminders).set(advance).where(eq(schema.reminders.id, r.id)).catch(() => {});
     }
+  };
+  for (let i = 0; i < due.length; i += 5) {
+    await Promise.all(due.slice(i, i + 5).map(processOne));
   }
 }
 
