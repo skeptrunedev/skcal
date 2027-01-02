@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { View, Text, Pressable, StyleSheet, BackHandler, Platform, Linking, Alert, KeyboardAvoidingView } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import * as SplashScreen from "expo-splash-screen";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
-import { makeStyles, useTheme, ThemeProvider, type Palette } from "./src/theme";
+import { makeStyles, useTheme, ThemeProvider, loadThemePref, type Palette } from "./src/theme";
 import {
   getToken,
   setToken,
@@ -17,12 +18,15 @@ import {
   deleteConversation,
   deleteAccount,
   todayLocal,
+  AccountUser,
   ChatMessage,
   ConversationSummary,
   ConversationDetail,
   Dashboard,
+  DashboardBundle,
   Billing,
   AppMode,
+  Settings,
 } from "./src/api";
 import { hydrateCache, clearCache, getCached, setCached, mutateCached, swr, cacheKeys } from "./src/cache";
 import { SignIn } from "./src/SignIn";
@@ -38,6 +42,23 @@ import { reconcilePendingTransactions, watchTransactions } from "./src/iap";
 import { pickFromLibrary, toUpload } from "./src/image";
 import { useOtaUpdates } from "./src/updates";
 import { PanelLeftIcon, PlusIcon } from "./src/icons";
+
+// Keep the native splash screen up until token, cache, and theme are all
+// ready, so boot transitions straight into the cached Today screen.
+if (Platform.OS !== "web") {
+  try {
+    SplashScreen.preventAutoHideAsync().catch(() => {});
+  } catch {
+    // splash control is best-effort
+  }
+}
+
+// Start the three cold-boot reads concurrently at module load, before React
+// renders. Each is a deduped promise, so ThemeProvider and Shell await the
+// same lookups instead of paying for them one after another.
+void hydrateCache().catch(() => {});
+void getToken().catch(() => {});
+void loadThemePref().catch(() => {});
 
 // Content height of the top bar (below the status-bar inset).
 const TOPBAR_H = 50;
@@ -102,7 +123,62 @@ function Shell() {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [search, setSearch] = useState("");
   const nonce = useRef(0);
+  const userFallbackRef = useRef(false);
+  const settingsFallbackRef = useRef(false);
   const [session, setSession] = useState<Session>({ key: "new-0", convId: null, messages: [] });
+
+  // Merge account fields from whichever source answered (dashboard bundle or
+  // the fallback endpoints) into state and the persisted cache.
+  const applyUser = useCallback((u: AccountUser) => {
+    if (u.email !== undefined) setEmail(u.email ?? null);
+    if (u.image !== undefined) setAvatarImage(u.image ?? null);
+    const prev = getCached<AccountUser>(cacheKeys.user);
+    const next = { ...(prev ?? {}), ...u };
+    if (!prev || prev.email !== next.email || prev.image !== next.image) setCached(cacheKeys.user, next);
+  }, []);
+
+  const applySettings = useCallback((st: Settings) => {
+    setMode(st.mode);
+    setOnboarded(st.onboarded);
+    if (!st.onboarded) setView("coach");
+    const prev = getCached<Settings>(cacheKeys.settings);
+    if (!prev || prev.mode !== st.mode || prev.onboarded !== st.onboarded) setCached(cacheKeys.settings, st);
+  }, []);
+
+  // Fallbacks for when the dashboard bundle doesn't carry account fields (an
+  // older worker) or Today isn't mounted (the app booted straight to coach).
+  const ensureUserFallback = useCallback(() => {
+    if (userFallbackRef.current) return;
+    userFallbackRef.current = true;
+    whoami()
+      .then((w) => applyUser({ email: w.email }))
+      .catch(() => {
+        userFallbackRef.current = false;
+      });
+    profileImage()
+      .then((img) => applyUser({ image: img }))
+      .catch(() => {});
+  }, [applyUser]);
+
+  const ensureSettingsFallback = useCallback(() => {
+    if (settingsFallbackRef.current) return;
+    settingsFallbackRef.current = true;
+    getSettings()
+      .then((st) => applySettings(st))
+      .catch(() => {
+        settingsFallbackRef.current = false;
+      });
+  }, [applySettings]);
+
+  const onBundleAccount = useCallback(
+    (b: DashboardBundle) => {
+      if (b.user) applyUser(b.user);
+      else ensureUserFallback();
+      if (b.settings) applySettings(b.settings);
+      else ensureSettingsFallback();
+    },
+    [applyUser, applySettings, ensureUserFallback, ensureSettingsFallback],
+  );
 
   const loadConversations = useCallback(async () => {
     const key = cacheKeys.conversations;
@@ -118,7 +194,7 @@ function Shell() {
   useEffect(() => {
     // Never leave the app on a blank boot screen: if secure storage throws
     // (locked keychain, unsigned build), fall through to sign-in instead.
-    // Hydrate the cache in parallel with reading the token.
+    // Token, cache, and theme pref are all already in flight from module load.
     let alive = true;
     Promise.all([
       getToken().catch((e) => {
@@ -126,8 +202,24 @@ function Shell() {
         return null;
       }),
       hydrateCache().catch(() => {}),
+      loadThemePref().catch(() => {}),
     ]).then(([t]) => {
       if (!alive) return;
+      if (t) {
+        const cachedUser = getCached<AccountUser>(cacheKeys.user);
+        if (cachedUser) {
+          if (cachedUser.email !== undefined) setEmail(cachedUser.email ?? null);
+          if (cachedUser.image !== undefined) setAvatarImage(cachedUser.image ?? null);
+        }
+        const cachedSettings = getCached<Settings>(cacheKeys.settings);
+        if (cachedSettings) {
+          setMode(cachedSettings.mode);
+          setOnboarded(cachedSettings.onboarded);
+          if (!cachedSettings.onboarded) setView("coach");
+        }
+        const cachedConversations = getCached<ConversationSummary[]>(cacheKeys.conversations);
+        if (cachedConversations) setConversations(cachedConversations);
+      }
       setAuthed(!!t);
       setReady(true);
     });
@@ -135,6 +227,17 @@ function Shell() {
       alive = false;
     };
   }, []);
+
+  // The first real frame is rendered (theme, token, and cache are ready), so
+  // let the native splash screen go.
+  useEffect(() => {
+    if (!ready) return;
+    try {
+      SplashScreen.hideAsync().catch(() => {});
+    } catch {
+      // web / unsupported: nothing to hide
+    }
+  }, [ready]);
 
   // Deep-link session injection: `skcal://session?token=…` stores the token and
   // marks us signed in. Possessing a valid session token IS authentication, so
@@ -155,16 +258,13 @@ function Shell() {
 
   useEffect(() => {
     if (!authed) return;
-    whoami().then((w) => setEmail(w.email)).catch(() => {});
-    profileImage().then(setAvatarImage).catch(() => {});
-    getSettings()
-      .then((st) => {
-        setMode(st.mode);
-        setOnboarded(st.onboarded);
-        if (!st.onboarded) setView("coach");
-      })
-      .catch(() => {});
-    loadConversations();
+    // When boot opened straight to the Agent tab (onboarding), Today isn't
+    // mounted to supply account fields from its dashboard bundle; fall back to
+    // the separate endpoints only if the cache doesn't have them yet.
+    if (view !== "today") {
+      if (!getCached<AccountUser>(cacheKeys.user)) ensureUserFallback();
+      if (!getCached<Settings>(cacheKeys.settings)) ensureSettingsFallback();
+    }
     // Billing and StoreKit reconciliation aren't needed for the first screen;
     // let them start after the initial paint.
     const deferred = setTimeout(() => {
@@ -174,7 +274,16 @@ function Shell() {
       });
     }, 300);
     return () => clearTimeout(deferred);
-  }, [authed, loadConversations]);
+    // Intentionally only on auth change: account fields come from the bundle.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authed]);
+
+  // Conversation summaries are only needed by the drawer or the Agent tab, so
+  // fetch them on first open rather than during cold boot.
+  useEffect(() => {
+    if (!authed) return;
+    if (drawerOpen || view === "coach") loadConversations();
+  }, [authed, drawerOpen, view, loadConversations]);
 
   // StoreKit renewals, refunds, and revocations on an App Store subscription
   // bought before skcal went free. Anything that lands while the app is open
@@ -203,6 +312,8 @@ function Shell() {
     setDrawerOpen(false);
     await setToken(null);
     await clearCache().catch(() => {});
+    userFallbackRef.current = false;
+    settingsFallbackRef.current = false;
     setEmail(null);
     setAvatarImage(null);
     setBilling(null);
@@ -244,7 +355,7 @@ function Shell() {
     const prev = mode;
     setMode(next);
     updateSettings({ mode: next })
-      .then((st) => setMode(st.mode))
+      .then((st) => applySettings(st))
       .catch((e) => {
         setMode(prev);
         Alert.alert("Couldn’t change the app mode", e instanceof Error ? e.message : String(e));
@@ -265,7 +376,8 @@ function Shell() {
     if (!asset) return;
     setUploadingAvatar(true);
     try {
-      setAvatarImage((await setAvatar(toUpload(asset))).image);
+      const res = await setAvatar(toUpload(asset));
+      applyUser({ image: res.image });
     } catch {
       // keep the current avatar
     } finally {
@@ -327,16 +439,15 @@ function Shell() {
     loadConversations();
     if (onboarded === false)
       getSettings()
-        .then((st) => {
-          setMode(st.mode);
-          setOnboarded(st.onboarded);
-        })
+        .then((st) => applySettings(st))
         .catch(() => {});
   };
   const skipOnboarding = () => {
-    setOnboarded(true);
+    applySettings({ mode, onboarded: true });
     setView("today");
-    updateSettings({ onboarded: true }).catch(() => {});
+    updateSettings({ onboarded: true })
+      .then((st) => applySettings(st))
+      .catch(() => {});
   };
 
   // Light content on the dark theme, dark content on the light one.
@@ -393,6 +504,7 @@ function Shell() {
             onAuthError={onAuthError}
             refreshKey={refreshKey}
             onDashboard={setDashboard}
+            onBundleAccount={onBundleAccount}
             workoutOnly={workoutOnly}
           />
         ) : view === "train" ? (
@@ -466,12 +578,6 @@ function Shell() {
 
 export default function App() {
   useOtaUpdates();
-  // Kick off the cache hydrate and token read while ThemeProvider resolves its
-  // stored preference, instead of waiting for the Shell to mount serially.
-  useEffect(() => {
-    hydrateCache().catch(() => {});
-    getToken().catch(() => {});
-  }, []);
   return (
     <SafeAreaProvider>
       <ThemeProvider>

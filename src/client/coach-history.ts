@@ -19,35 +19,49 @@ export function coachTitleFromText(text: string): string {
 
 export function useCoachHistory(email?: string | null) {
   const conversations = useCached<CoachConversationSummary[]>(CACHE_KEYS.coachSummaries) ?? [];
-  // True once the first summary-list attempt settles — deep links wait on
-  // this before deciding whether the URL's conversation id exists.
-  const [loaded, setLoaded] = useState(false);
-  const nonceRef = useRef(0);
-  const openReqRef = useRef(0);
-  const [session, setSession] = useState<CoachSession>({ key: "new-0", convId: null, messages: [], loading: false });
   // undefined = always enabled; null/"" waits until a signed-in email exists
   // so the cache scope has hydrated for that user before we seed it.
   const emailKey = email === undefined ? "any" : email ?? "";
+  // Summary list is loaded lazily (coach view or nav drawer), never on Today
+  // boot. Deep links wait on `loaded` before resolving the URL's id.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const loaded = emailKey !== "" && loadedKey === emailKey;
+  const loadStartedRef = useRef<string | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const nonceRef = useRef(0);
+  const openReqRef = useRef(0);
+  const [session, setSession] = useState<CoachSession>({ key: "new-0", convId: null, messages: [], loading: false });
 
+  // Reset lazy-load state when the signed-in identity changes (or signs out).
   useEffect(() => {
-    if (!emailKey) return;
-    let alive = true;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadStartedRef.current = null;
+    setLoadedKey(null);
+    return () => {
+      loadAbortRef.current?.abort();
+    };
+  }, [emailKey]);
+
+  const ensureLoaded = useCallback(() => {
+    if (!emailKey || loadStartedRef.current === emailKey) return;
+    loadStartedRef.current = emailKey;
     const controller = new AbortController();
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = controller;
     api
       .listConversationSummaries(controller.signal)
       .then((list) => {
-        if (alive) seedCache(CACHE_KEYS.coachSummaries, list);
+        if (!controller.signal.aborted) seedCache(CACHE_KEYS.coachSummaries, list);
       })
       .catch(() => {
         /* history is best-effort — keep whatever cache had */
       })
       .finally(() => {
-        if (alive) setLoaded(true);
+        if (loadAbortRef.current !== controller) return;
+        loadAbortRef.current = null;
+        setLoadedKey(emailKey);
       });
-    return () => {
-      alive = false;
-      controller.abort();
-    };
   }, [emailKey]);
 
   const newChat = useCallback(() => {
@@ -135,6 +149,7 @@ export function useCoachHistory(email?: string | null) {
     conversations,
     activeId: session.convId,
     loaded,
+    ensureLoaded,
     session,
     newChat,
     openConversation,

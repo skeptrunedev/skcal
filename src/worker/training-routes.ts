@@ -681,6 +681,58 @@ const todayOf = (c: Ctx) => {
 };
 const deleted = (c: Ctx, ok: boolean) => (ok ? c.json({ ok: true }) : c.json({ error: "not found" }, 404));
 
+// ---- revalidating JSON responses -------------------------------------------
+// Private JSON snapshots (dashboard, training bootstrap) get a weak ETag so a
+// conditional request costs a bodyless 304. Serialize once, hash with FNV-1a
+// (two independent accumulators for a 64-bit-ish tag), and compare weakly per
+// If-None-Match semantics.
+const REVALIDATE_CACHE_CONTROL = "private, max-age=0, must-revalidate";
+export function weakEtag(body: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < body.length; i++) {
+    const code = body.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  h1 ^= body.length;
+  h1 = Math.imul(h1, 0x01000193);
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
+  return `W/"${hex(h1)}${hex(h2)}"`;
+}
+export function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const norm = (v: string) => v.trim().replace(/^W\//, "").replace(/^"|"$/g, "");
+  const want = norm(etag);
+  return header.split(",").some((part) => {
+    const v = part.trim();
+    return v === "*" || norm(v) === want;
+  });
+}
+export function jsonResponse(
+  c: { req: { header: (name: string) => string | undefined } },
+  body: unknown,
+): Response {
+  const json = JSON.stringify(body);
+  const etag = weakEtag(json);
+  if (ifNoneMatchMatches(c.req.header("if-none-match"), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: { etag, "cache-control": REVALIDATE_CACHE_CONTROL },
+    });
+  }
+  return new Response(json, {
+    status: 200,
+    headers: {
+      "content-type": "application/json",
+      etag,
+      "cache-control": REVALIDATE_CACHE_CONTROL,
+    },
+  });
+}
+
 /** The phases + training routes, mounted on the main app with app.route("/", trainingRoutes). */
 export const trainingRoutes = new Hono<Env>();
 const app = trainingRoutes;
@@ -883,7 +935,7 @@ app.get("/api/training/bootstrap", async (c) => {
     currentSessionForUser(c, email),
     listExercisesForUser(c, email, c.req.query("muscle") || undefined),
   ]);
-  return c.json({
+  return jsonResponse(c, {
     mesocycles: mesoList.mesocycles,
     active: mesoList.active,
     current,

@@ -29,6 +29,8 @@ export const cacheKeys = {
   meso: (id: string) => `training:meso:${id}`,
   conversations: "conversations:summary",
   conversation: (id: string) => `conversation:${id}`,
+  user: "account:user",
+  settings: "account:settings",
 };
 
 function notify(key: string) {

@@ -48,6 +48,7 @@ export async function getToken(): Promise<string | null> {
   return tokenLoad;
 }
 export async function setToken(t: string | null): Promise<void> {
+  if (cachedToken !== t) photoSources.clear();
   cachedToken = t;
   tokenLoaded = true;
   if (WEB) {
@@ -59,13 +60,34 @@ export async function setToken(t: string | null): Promise<void> {
   else await SecureStore.deleteItemAsync(TOKEN_KEY);
 }
 
+export type PhotoSource = { uri: string; headers?: Record<string, string> };
+// <Image> compares `source` by identity, so returning a fresh object on every
+// render makes it treat the image as changed. Cache by token + uri and clear
+// whenever the session token changes; bounded so long chats can't grow it
+// without limit.
+const PHOTO_SOURCE_CACHE_MAX = 256;
+const photoSources = new Map<string, PhotoSource>();
+
 // RN <Image> source for a persisted agent photo (`/api/agent/photos/…`) —
 // same-origin on the web app, so mobile must attach the bearer header itself.
-export function photoSource(image: string): { uri: string; headers?: Record<string, string> } {
+export function photoSource(image: string): PhotoSource {
+  const key = `${cachedToken ?? ""}:${image}`;
+  const hit = photoSources.get(key);
+  if (hit) return hit;
   // A photo just sent from this device is still its inline data URL.
-  if (image.startsWith("data:")) return { uri: image };
-  const uri = image.startsWith("http") ? image : `${BASE}${image}`;
-  return { uri, headers: { ...CLIENT_HEADERS, ...(cachedToken ? { authorization: `Bearer ${cachedToken}` } : {}) } };
+  let source: PhotoSource;
+  if (image.startsWith("data:")) {
+    source = { uri: image };
+  } else {
+    const uri = image.startsWith("http") ? image : `${BASE}${image}`;
+    source = { uri, headers: { ...CLIENT_HEADERS, ...(cachedToken ? { authorization: `Bearer ${cachedToken}` } : {}) } };
+  }
+  if (photoSources.size >= PHOTO_SOURCE_CACHE_MAX) {
+    const oldest = photoSources.keys().next().value;
+    if (oldest !== undefined) photoSources.delete(oldest);
+  }
+  photoSources.set(key, source);
+  return source;
 }
 
 async function req(path: string, init: RequestInit = {}): Promise<Response> {
@@ -142,17 +164,24 @@ export async function dashboard(day: string = todayLocal()): Promise<Dashboard> 
   return r.json() as Promise<Dashboard>;
 }
 
+/** Account fields carried on the dashboard bundle so cold boot is one request. */
+export type AccountUser = { email?: string | null; image?: string | null };
+
 /** Today's dashboard plus the day's side data in one request. */
 export type DashboardBundle = Dashboard & {
   meals?: Meal[];
   workouts?: Workout[];
   reminders?: { reminders: Reminder[]; phoneLinked: boolean };
   weights?: WeightReading[];
+  settings?: Settings;
+  user?: AccountUser;
 };
 
 export async function dashboardBundle(day: string = todayLocal()): Promise<DashboardBundle> {
   const tz = new Date().getTimezoneOffset();
-  const r = await req(`/api/dashboard?date=${day}&tz=${tz}&include=meals,workouts,reminders,weights`);
+  const r = await req(
+    `/api/dashboard?date=${day}&tz=${tz}&include=meals,workouts,reminders,weights,settings,user`,
+  );
   if (r.status === 401) throw new Error("unauthorized");
   if (!r.ok) throw new Error(`dashboard → ${r.status}`);
   return r.json() as Promise<DashboardBundle>;

@@ -11,7 +11,7 @@ import { z } from "zod";
 import * as schema from "../db/schema";
 import { isValidTimeZone, localDayInTz, localTimeLineInTz, nextFireAt, offsetMinutesToTz, parseDays, zonedTimeToUtc } from "./reminders";
 import { getAuth, SMS_ONLY_MESSAGE, smsAllowed, twilioVerify } from "./auth";
-import { trainingRoutes } from "./training-routes";
+import { jsonResponse, trainingRoutes } from "./training-routes";
 import { endPhaseForUser, listPhasesForUser, phaseLine, startPhaseForUser, updatePhaseForUser } from "./phases";
 import {
   addDayForUser,
@@ -1396,7 +1396,7 @@ async function getTargets(c: { env: Bindings }, email: string): Promise<Targets 
     goalWeightKg: null,
     startWeightKg: null,
     targetDate: null,
-    startDate: Date.now(),
+    startDate: null,
     dailyKcalTarget: null,
     proteinTargetG: null,
     heightCm: null,
@@ -1568,6 +1568,32 @@ app.put("/api/settings", async (c) => {
 });
 
 // ---- dashboard aggregate ---------------------------------------------------
+type LatestMeasurementRow = { site: string; valueCm: number; ts: number; id: number };
+
+/**
+ * The newest measurement for each body site in one SQL query (ROW_NUMBER
+ * partitioned by site), so D1 sends back ~10 rows instead of hundreds. When
+ * `beforeMs` is given, only readings before that cutoff are considered.
+ */
+async function latestMeasurementsForUser(
+  c: { env: { DB: D1Database } },
+  email: string,
+  beforeMs?: number,
+): Promise<LatestMeasurementRow[]> {
+  const stmt = c.env.DB.prepare(
+    `SELECT site, value_cm AS valueCm, ts, id FROM (
+       SELECT site, value_cm, ts, id,
+              ROW_NUMBER() OVER (PARTITION BY site ORDER BY ts DESC, id DESC) AS rn
+       FROM measurements
+       WHERE user_email = ?1${beforeMs != null ? " AND ts < ?2" : ""}
+     ) WHERE rn = 1 ORDER BY ts DESC, id DESC`,
+  );
+  const res =
+    beforeMs != null
+      ? await stmt.bind(email, beforeMs).all<LatestMeasurementRow>()
+      : await stmt.bind(email).all<LatestMeasurementRow>();
+  return res.results ?? [];
+}
 /**
  * @openapi
  * /api/dashboard:
@@ -1612,26 +1638,31 @@ app.get("/api/dashboard", async (c) => {
   const wantWorkouts = include.has("workouts");
   const wantReminders = include.has("reminders");
   const wantWeights = include.has("weights");
+  const wantSettings = include.has("settings");
+  const wantUser = include.has("user");
 
-  const weightPromise = db(c)
-    .select()
-    .from(schema.weightReadings)
-    .where(and(eq(schema.weightReadings.userEmail, email), lt(schema.weightReadings.ts, cutoff)))
-    .orderBy(desc(schema.weightReadings.ts), desc(schema.weightReadings.id))
-    .limit(120);
-  const measurementsPromise = db(c)
-    .select()
-    .from(schema.measurements)
-    .where(and(eq(schema.measurements.userEmail, email), lt(schema.measurements.ts, cutoff)))
-    .orderBy(desc(schema.measurements.ts), desc(schema.measurements.id))
-    .limit(500);
+  const weightRowsPromise: Promise<(typeof schema.weightReadings.$inferSelect)[]> = Promise.resolve(
+    db(c)
+      .select()
+      .from(schema.weightReadings)
+      .where(and(eq(schema.weightReadings.userEmail, email), lt(schema.weightReadings.ts, cutoff)))
+      .orderBy(desc(schema.weightReadings.ts), desc(schema.weightReadings.id))
+      .limit(120),
+  );
+  // Reuse the rows we already fetch for the trend/weights in phase progress,
+  // mapped ascending by time; listPhasesForUser only uses them when they reach
+  // back past the earliest phase start.
+  const prefetchedWeightsPromise = weightRowsPromise.then((rows) =>
+    rows.map((r) => ({ t: r.ts.getTime(), kg: r.weightKg })).reverse(),
+  );
+  const measurementsPromise = latestMeasurementsForUser(c, email, cutoff.getTime());
   const nutritionPromise = db(c)
     .select()
     .from(schema.nutritionDays)
     .where(and(eq(schema.nutritionDays.userEmail, email), eq(schema.nutritionDays.date, today)))
     .limit(1);
   const targetsPromise = getTargets(c, email);
-  const phasesPromise = listPhasesForUser(c, email, today);
+  const phasesPromise = listPhasesForUser(c, email, today, prefetchedWeightsPromise);
   const mealsPromise = wantMeals
     ? Promise.all([
         db(c)
@@ -1667,9 +1698,17 @@ app.get("/api/dashboard", async (c) => {
         .orderBy(desc(schema.workouts.startedAt), desc(schema.workouts.createdAt))
     : Promise.resolve(null);
   const remindersPromise = wantReminders ? listRemindersForUser(c, email) : Promise.resolve(null);
+  const settingsPromise = wantSettings ? getSettingsFor(c, email) : Promise.resolve(null);
+  const userPromise = wantUser
+    ? db(c)
+        .select({ email: schema.user.email, image: schema.user.image })
+        .from(schema.user)
+        .where(eq(schema.user.email, email))
+        .limit(1)
+    : Promise.resolve(null);
 
-  const [weightRows, mRows, nutToday, targets, phases, meals, workoutRows, reminders] = await Promise.all([
-    weightPromise,
+  const [weightRows, mRows, nutToday, targets, phases, meals, workoutRows, reminders, settings, userRows] = await Promise.all([
+    weightRowsPromise,
     measurementsPromise,
     nutritionPromise,
     targetsPromise,
@@ -1677,6 +1716,8 @@ app.get("/api/dashboard", async (c) => {
     mealsPromise,
     workoutsPromise,
     remindersPromise,
+    settingsPromise,
+    userPromise,
   ]);
   const trend = weightRows.map((r) => ({ ts: r.ts.getTime(), kg: r.weightKg })).reverse();
   const latest = weightRows[0] ?? null;
@@ -1684,13 +1725,11 @@ app.get("/api/dashboard", async (c) => {
   const lastWeek = weightRows.filter((r) => r.ts.getTime() >= weekCut);
   const weeklyAvgKg = lastWeek.length ? lastWeek.reduce((s, r) => s + r.weightKg, 0) / lastWeek.length : null;
 
-  const seen = new Set<string>();
-  const measurementsLatest: { site: string; valueCm: number; ts: number }[] = [];
-  for (const m of mRows) {
-    if (seen.has(m.site)) continue;
-    seen.add(m.site);
-    measurementsLatest.push({ site: m.site, valueCm: m.valueCm, ts: m.ts.getTime() });
-  }
+  const measurementsLatest: { site: string; valueCm: number; ts: number }[] = mRows.map((m) => ({
+    site: m.site,
+    valueCm: m.valueCm,
+    ts: m.ts,
+  }));
   const shoulders = measurementsLatest.find((m) => m.site === "shoulders")?.valueCm;
   const waist = measurementsLatest.find((m) => m.site === "waist")?.valueCm;
   const shoulderToWaist = shoulders && waist ? shoulders / waist : null;
@@ -1716,7 +1755,12 @@ app.get("/api/dashboard", async (c) => {
       source: r.source,
     }));
   }
-  return c.json(data);
+  if (wantSettings) data.settings = settings ?? { mode: "full" as schema.AppMode, onboarded: false };
+  if (wantUser) {
+    const u = userRows?.[0];
+    data.user = { email: u?.email ?? email, image: u?.image ?? null };
+  }
+  return jsonResponse(c, data);
 });
 
 // ---- scale ingest (token-auth; attributed to a configured user) ------------
@@ -2406,10 +2450,19 @@ app.patch("/api/nutrition/items/:id", async (c) => {
 // Immutable R2 objects: serve with a stable ETag and honor If-None-Match with
 // a bodyless 304, letting R2 skip the read via a conditional get.
 const PHOTO_CACHE_CONTROL = "private, max-age=31536000, immutable";
+const PHOTO_EDGE_CACHE_ORIGIN = "https://photos-cache.internal";
 function etagMatchesHeader(header: string, obj: R2Object): boolean {
   return header.split(",").some((part) => {
     const v = part.trim().replace(/^W\//, "");
     return v === "*" || v === obj.httpEtag || v === obj.etag || v === `"${obj.etag}"`;
+  });
+}
+function etagHeaderMatches(header: string, etag: string): boolean {
+  const norm = (v: string) => v.trim().replace(/^W\//, "").replace(/^"|"$/g, "");
+  const want = norm(etag);
+  return header.split(",").some((part) => {
+    const v = part.trim();
+    return v === "*" || norm(v) === want;
   });
 }
 function photoResponse(obj: R2ObjectBody): Response {
@@ -2426,33 +2479,74 @@ async function servePhoto(
   key: string,
 ): Promise<Response> {
   const ifNoneMatch = c.req.header("if-none-match");
-  if (ifNoneMatch) {
-    let conditional: R2ObjectBody | R2Object | null = null;
+  const owner = c.get("email") ?? "";
+  // R2 objects are immutable per key, so an edge cache hit avoids R2 latency.
+  // Guard for runtimes (Miniflare/tests) where caches.default isn't available.
+  const edgeCache = typeof caches !== "undefined" && caches.default ? caches.default : null;
+  const cacheKey = edgeCache
+    ? new Request(`${PHOTO_EDGE_CACHE_ORIGIN}/${encodeURIComponent(owner)}/${encodeURIComponent(key)}`, { method: "GET" })
+    : null;
+  if (edgeCache && cacheKey) {
     try {
-      conditional = await c.env.PHOTOS.get(key, { onlyIf: { etagMatches: ifNoneMatch } });
+      const cached = await edgeCache.match(cacheKey);
+      if (cached) {
+        const etag = cached.headers.get("etag");
+        if (ifNoneMatch && etag && etagHeaderMatches(ifNoneMatch, etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: { etag, "cache-control": PHOTO_CACHE_CONTROL },
+          });
+        }
+        return cached;
+      }
     } catch {
-      conditional = null;
+      /* cache unavailable — fall through to R2 */
     }
-    if (conditional && etagMatchesHeader(ifNoneMatch, conditional)) {
-      return new Response(null, {
-        status: 304,
-        headers: { etag: conditional.httpEtag, "cache-control": PHOTO_CACHE_CONTROL },
-      });
+  }
+
+  const fromR2 = async (): Promise<Response> => {
+    if (ifNoneMatch) {
+      let conditional: R2ObjectBody | R2Object | null = null;
+      try {
+        conditional = await c.env.PHOTOS.get(key, { onlyIf: { etagMatches: ifNoneMatch } });
+      } catch {
+        conditional = null;
+      }
+      if (conditional && etagMatchesHeader(ifNoneMatch, conditional)) {
+        return new Response(null, {
+          status: 304,
+          headers: { etag: conditional.httpEtag, "cache-control": PHOTO_CACHE_CONTROL },
+        });
+      }
+      if (conditional && "body" in conditional) return photoResponse(conditional);
+      const obj = await c.env.PHOTOS.get(key);
+      if (!obj) return c.notFound();
+      if (etagMatchesHeader(ifNoneMatch, obj)) {
+        return new Response(null, {
+          status: 304,
+          headers: { etag: obj.httpEtag, "cache-control": PHOTO_CACHE_CONTROL },
+        });
+      }
+      return photoResponse(obj);
     }
-    if (conditional && "body" in conditional) return photoResponse(conditional);
     const obj = await c.env.PHOTOS.get(key);
     if (!obj) return c.notFound();
-    if (etagMatchesHeader(ifNoneMatch, obj)) {
-      return new Response(null, {
-        status: 304,
-        headers: { etag: obj.httpEtag, "cache-control": PHOTO_CACHE_CONTROL },
-      });
-    }
     return photoResponse(obj);
+  };
+
+  const res = await fromR2();
+  if (res.status === 200 && edgeCache && cacheKey) {
+    try {
+      c.executionCtx?.waitUntil(
+        edgeCache.put(cacheKey, res.clone()).catch(() => {
+          /* best-effort cache write */
+        }),
+      );
+    } catch {
+      /* executionCtx not available (e.g. tests) — skip caching */
+    }
   }
-  const obj = await c.env.PHOTOS.get(key);
-  if (!obj) return c.notFound();
-  return photoResponse(obj);
+  return res;
 }
 
 // Serve a meal photo from R2, scoped to the requesting user's own keys.
@@ -2708,6 +2802,19 @@ async function buildCoachSystem(
   mode: schema.AppMode = "full",
 ): Promise<string> {
   if (mode === "workout") return buildWorkoutCoachSystem(c, email, today, tzMin);
+  const weightRowsPromise: Promise<(typeof schema.weightReadings.$inferSelect)[]> = Promise.resolve(
+    db(c)
+      .select()
+      .from(schema.weightReadings)
+      .where(eq(schema.weightReadings.userEmail, email))
+      .orderBy(desc(schema.weightReadings.ts), desc(schema.weightReadings.id))
+      .limit(120),
+  );
+  // Share the already-fetched weights with phase progress (ascending by time);
+  // listPhasesForUser fetches its own scan if this window misses an older phase.
+  const prefetchedWeightsPromise = weightRowsPromise.then((rows) =>
+    rows.map((r) => ({ t: r.ts.getTime(), kg: r.weightKg })).reverse(),
+  );
   const [targets, nutToday, workoutLine, weightRows, mRows, memoryLines, phases, training] = await Promise.all([
     getTargets(c, email),
     db(c)
@@ -2716,20 +2823,10 @@ async function buildCoachSystem(
       .where(and(eq(schema.nutritionDays.userEmail, email), eq(schema.nutritionDays.date, today)))
       .limit(1),
     workoutsOnDayLine(c, email, today),
-    db(c)
-      .select()
-      .from(schema.weightReadings)
-      .where(eq(schema.weightReadings.userEmail, email))
-      .orderBy(desc(schema.weightReadings.ts), desc(schema.weightReadings.id))
-      .limit(120),
-    db(c)
-      .select()
-      .from(schema.measurements)
-      .where(eq(schema.measurements.userEmail, email))
-      .orderBy(desc(schema.measurements.ts), desc(schema.measurements.id))
-      .limit(200),
+    weightRowsPromise,
+    latestMeasurementsForUser(c, email),
     memoryLinesFor(c, email),
-    listPhasesForUser(c, email, today),
+    listPhasesForUser(c, email, today, prefetchedWeightsPromise),
     trainingLines(c, email),
   ]);
   const kcalIn = nutToday[0]?.kcal ?? 0;
@@ -2745,13 +2842,7 @@ async function buildCoachSystem(
   });
   const prevWeekAvgKg = prevWeekRows.length ? prevWeekRows.reduce((s, r) => s + r.weightKg, 0) / prevWeekRows.length : null;
 
-  const seenSites = new Set<string>();
-  const latestMeasurements: { site: string; valueCm: number }[] = [];
-  for (const m of mRows) {
-    if (seenSites.has(m.site)) continue;
-    seenSites.add(m.site);
-    latestMeasurements.push({ site: m.site, valueCm: m.valueCm });
-  }
+  const latestMeasurements = mRows.map((m) => ({ site: m.site, valueCm: m.valueCm }));
   const shoulders = latestMeasurements.find((m) => m.site === "shoulders")?.valueCm;
   const waist = latestMeasurements.find((m) => m.site === "waist")?.valueCm;
   const stw = shoulders && waist ? (shoulders / waist).toFixed(3) : null;

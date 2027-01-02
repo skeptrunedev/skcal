@@ -166,27 +166,39 @@ export async function activePhase(c: Env, email: string) {
   )[0];
 }
 
-export async function listPhasesForUser(c: Env, email: string, today: string, prefetchedWeights?: WeightPoint[]) {
+export async function listPhasesForUser(
+  c: Env,
+  email: string,
+  today: string,
+  prefetchedWeights?: WeightPoint[] | Promise<WeightPoint[] | undefined>,
+) {
   const since = new Date(dayMs(today) - 28 * DAY_MS).toISOString().slice(0, 10);
   const sinceMs = dayMs(since);
-  const [rows, intake] = await Promise.all([
+  const [rows, intake, prefetched] = await Promise.all([
     db(c).select().from(schema.phases).where(eq(schema.phases.userEmail, email)).orderBy(desc(schema.phases.startDate)),
     db(c)
       .select({ date: schema.nutritionDays.date, kcal: schema.nutritionDays.kcal })
       .from(schema.nutritionDays)
       .where(and(eq(schema.nutritionDays.userEmail, email), gte(schema.nutritionDays.date, since))),
+    prefetchedWeights ?? Promise.resolve(undefined),
   ]);
   // One weight scan covers both the earliest phase's progress and the 28-day
-  // maintenance window. Callers can hand over weights they already fetched.
+  // maintenance window. Callers can hand over weights they already fetched
+  // (ascending by time), but a capped window (e.g. the latest 120 readings) may
+  // start after an older phase's start, so only reuse it when it reaches back
+  // to the earliest date we need; otherwise fetch the full window.
+  const earliestStartMs = rows.reduce<number | null>((min, p) => {
+    const ms = dayMs(p.startDate);
+    return min == null || ms < min ? ms : min;
+  }, null);
+  const scanSinceMs = earliestStartMs != null ? Math.min(sinceMs, earliestStartMs) : sinceMs;
   let weights: WeightPoint[];
-  if (prefetchedWeights) {
-    weights = prefetchedWeights;
+  // Dashboard/coach fetch at most 120 readings; fewer than that means the
+  // caller already has every reading in its window, while a full 120 needs its
+  // oldest point to reach back to the earliest date phase progress needs.
+  if (prefetched && (prefetched.length < 120 || prefetched[0].t <= scanSinceMs)) {
+    weights = prefetched;
   } else {
-    const earliestStartMs = rows.reduce<number | null>((min, p) => {
-      const ms = dayMs(p.startDate);
-      return min == null || ms < min ? ms : min;
-    }, null);
-    const scanSinceMs = earliestStartMs != null ? Math.min(sinceMs, earliestStartMs) : sinceMs;
     weights = await weightPoints(c, email, scanSinceMs);
   }
   const phases: PhaseOut[] = rows.map((p) => ({ ...phaseOut(p), progress: phaseProgress(p, weights, today) }));

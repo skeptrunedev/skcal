@@ -267,7 +267,9 @@ function newSet(s: Slot, week: number, position: number, t: { targetReps: number
 
 async function loadMeso(c: Env, email: string, id: string) {
   const d = db(c);
-  const [mesoRows, days, slots, sets, feedback, sessions] = await Promise.all([
+  // One D1 batch = one HTTP subrequest for all six reads, instead of six
+  // parallel round trips.
+  const [mesoRows, days, slots, sets, feedback, sessions] = await d.batch([
     d.select().from(schema.mesocycles).where(and(eq(schema.mesocycles.id, id), eq(schema.mesocycles.userEmail, email))).limit(1),
     d
       .select()
@@ -345,9 +347,9 @@ function mesoSummary(L: Loaded) {
 
 export async function listMesocyclesForUser(c: Env, email: string) {
   const d = db(c);
-  // Load every mesocycle and all five child tables in one indexed round trip
-  // instead of 1 + 6N sequential queries, then group the children in memory.
-  const [rows, allDays, allSlots, allSets, allFeedback, allSessions] = await Promise.all([
+  // Load every mesocycle and all five child tables in one indexed D1 batch
+  // (one HTTP subrequest instead of six), then group the children in memory.
+  const [rows, allDays, allSlots, allSets, allFeedback, allSessions] = await d.batch([
     d.select().from(schema.mesocycles).where(eq(schema.mesocycles.userEmail, email)).orderBy(desc(schema.mesocycles.createdAt)),
     d
       .select()

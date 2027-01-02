@@ -93,6 +93,14 @@ async function writePref(p: ThemePref): Promise<void> {
   }
 }
 
+// One shared read so the boot sequence (token + cache + theme) can start all
+// three keystore lookups at once instead of waiting for ThemeProvider first.
+let prefLoad: Promise<ThemePref> | null = null;
+export function loadThemePref(): Promise<ThemePref> {
+  if (!prefLoad) prefLoad = readPref();
+  return prefLoad;
+}
+
 // Native chrome (alerts, pickers, the keyboard) follows the app's choice too.
 // "unspecified" hands it back to the OS, which is what System means.
 function applyNative(p: ThemePref) {
@@ -114,7 +122,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const os = useColorScheme();
 
   useEffect(() => {
-    readPref().then((p) => {
+    loadThemePref().then((p) => {
       applyNative(p);
       setPrefState(p);
     });

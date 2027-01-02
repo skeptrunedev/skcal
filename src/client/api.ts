@@ -20,17 +20,38 @@ function reauth(): never {
   throw new Error("Session expired — reloading to sign in…");
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Called on any 401 response so the app can drop the cached identity + cache. */
+export function setUnauthorizedHandler(fn: (() => void) | null) {
+  unauthorizedHandler = fn;
+}
+
+export function isUnauthorized(e: unknown): boolean {
+  return (e as { status?: number } | null)?.status === 401;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 // Use redirect:"manual" so an Access login redirect surfaces as an
 // opaqueredirect response we can detect, rather than a thrown CORS error.
 export async function rawFetch(url: string, init?: RequestInit): Promise<Response> {
   const r = await fetch(url, { ...init, redirect: "manual" });
   if (r.type === "opaqueredirect" || r.status === 0) reauth();
+  if (r.status === 401) unauthorizedHandler?.();
   return r;
 }
 
 async function jget<T>(url: string, signal?: AbortSignal): Promise<T> {
   const r = await rawFetch(url, signal ? { signal } : undefined);
-  if (!r.ok) throw new Error(`GET ${url} → ${r.status}`);
+  if (!r.ok) throw new ApiError(`GET ${url} → ${r.status}`, r.status);
   return r.json() as Promise<T>;
 }
 
@@ -41,7 +62,7 @@ async function jsend(url: string, method: string, body: unknown, signal?: AbortS
     body: JSON.stringify(body),
     signal,
   });
-  if (!r.ok) throw new Error(`${method} ${url} → ${r.status}`);
+  if (!r.ok) throw new ApiError(`${method} ${url} → ${r.status}`, r.status);
 }
 
 // JSON request that surfaces the server's { error } message on failure.
@@ -53,7 +74,7 @@ async function jcall<T>(url: string, method: string, body?: unknown, signal?: Ab
     signal,
   });
   const data = (await r.json().catch(() => ({}))) as T & { error?: string };
-  if (!r.ok) throw new Error(data.error ?? `${method} ${url} → ${r.status}`);
+  if (!r.ok) throw new ApiError(data.error ?? `${method} ${url} → ${r.status}`, r.status);
   return data;
 }
 
@@ -142,6 +163,8 @@ export type DashboardBundle = DashboardData & {
   workouts?: Workout[];
   reminders?: { reminders: Reminder[]; phoneLinked: boolean };
   weights?: WeightReading[];
+  settings?: Settings;
+  user?: { email?: string; name?: string | null; image?: string | null };
 };
 
 export type TrainingBootstrap = {
@@ -163,7 +186,7 @@ export const api = {
     jget<DashboardData>(`/api/dashboard?date=${date}&tz=${new Date().getTimezoneOffset()}`, signal),
   dashboardBundle: (date: string, signal?: AbortSignal) =>
     jget<DashboardBundle>(
-      `/api/dashboard?date=${date}&tz=${new Date().getTimezoneOffset()}&include=meals,workouts,reminders,weights`,
+      `/api/dashboard?date=${date}&tz=${new Date().getTimezoneOffset()}&include=meals,workouts,reminders,weights,settings,user`,
       signal,
     ),
   whoami: () => jget<{ email: string }>(`/api/whoami`),

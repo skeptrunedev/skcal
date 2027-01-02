@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { PanelLeft, Plus } from "lucide-react";
-import type { AppMode, DashboardData } from "../shared/types";
-import { api, todayLocal } from "./api";
+import type { AppMode, DashboardData, Settings } from "../shared/types";
+import { api, isUnauthorized, setUnauthorizedHandler, todayLocal } from "./api";
 import type { Billing, DashboardBundle } from "./api";
 import {
   CACHE_KEYS,
@@ -112,18 +112,102 @@ type IdleWindow = Window & {
   cancelIdleCallback?: (id: number) => void;
 };
 
+// Last signed-in identity, cached so a cold load can paint Today from cache
+// and start the dashboard bundle in parallel with /api/auth/get-session.
+type LastUser = { email: string; name: string | null; image: string | null };
+const LAST_USER_KEY = "skcal-last-user";
+
+function readLastUser(): LastUser | null {
+  try {
+    const raw = localStorage.getItem(LAST_USER_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as Partial<LastUser>;
+    if (typeof v?.email !== "string" || !v.email) return null;
+    return {
+      email: v.email,
+      name: typeof v.name === "string" ? v.name : null,
+      image: typeof v.image === "string" ? v.image : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeLastUser(u: LastUser) {
+  try {
+    localStorage.setItem(LAST_USER_KEY, JSON.stringify(u));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function clearLastUser() {
+  try {
+    localStorage.removeItem(LAST_USER_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export default function App() {
   // Better Auth session gates the whole app: signed out → the sign-in screen,
-  // signed in → the tracker. `isPending` is the initial session fetch.
+  // signed in → the tracker. `isPending` is the initial session fetch; while
+  // it's pending we optimistically use the cached identity below.
   const { data: session, isPending } = useSession();
-  const email = session?.user?.email ?? null;
+  const sessionUser = !isPending ? session?.user ?? null : null;
+  const sessionEmail = sessionUser?.email ?? null;
+  const [cachedUser, setCachedUser] = useState<LastUser | null>(() => readLastUser());
+  const [authRevoked, setAuthRevoked] = useState(false);
+  const optimisticUser = isPending && !authRevoked ? cachedUser : null;
+  const activeUser = sessionUser ?? optimisticUser;
+  const email = activeUser?.email ?? null;
   // Namespace the SWR cache (and hydrate it from localStorage) before any
   // cache read below. Idempotent per email.
   if (email) setCacheScope(email);
   // Session carries the profile image (Gravatar/Google/uploaded); override it
   // locally after an upload so the new avatar shows without a session refetch.
   const [avatarOverride, setAvatarOverride] = useState<string | null>(null);
-  const avatar = avatarOverride ?? session?.user?.image ?? null;
+  const [bundleAvatar, setBundleAvatar] = useState<string | null>(null);
+  const avatar = avatarOverride ?? sessionUser?.image ?? bundleAvatar ?? optimisticUser?.image ?? null;
+
+  // Any 401 from an API call means the session is gone: drop the cached
+  // identity + data and show the sign-in screen.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearLastUser();
+      setCachedUser(null);
+      setBundleAvatar(null);
+      setAuthRevoked(true);
+      clearCache();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  // Remember the signed-in user summary for the next cold load.
+  useEffect(() => {
+    if (!sessionUser?.email) return;
+    const next: LastUser = {
+      email: sessionUser.email,
+      name: sessionUser.name ?? null,
+      image: sessionUser.image ?? null,
+    };
+    setCachedUser((prev) =>
+      prev && prev.email === next.email && prev.name === next.name && prev.image === next.image ? prev : next,
+    );
+  }, [sessionUser?.email, sessionUser?.name, sessionUser?.image]);
+
+  useEffect(() => {
+    if (cachedUser) writeLastUser(cachedUser);
+  }, [cachedUser]);
+
+  // Session resolved as signed out: forget the cached identity and cache.
+  useEffect(() => {
+    if (isPending || sessionEmail) return;
+    clearLastUser();
+    setCachedUser(null);
+    setBundleAvatar(null);
+    clearCache();
+  }, [isPending, sessionEmail]);
 
   // The day everything on Today reflects (weight, nutrition, food log).
   const [day, setDay] = useState(() => todayLocal());
@@ -142,6 +226,7 @@ export default function App() {
   useEffect(() => {
     billingRequestedRef.current = false;
     setBilling(null);
+    setBundleAvatar(null);
   }, [email]);
   const ensureBilling = useCallback(() => {
     if (!email || billingRequestedRef.current) return;
@@ -157,22 +242,8 @@ export default function App() {
   // strips calories, food, the scale, and weigh-ins out of every screen.
   const [mode, setMode] = useState<AppMode>("full");
   // False for a new account: the app opens on the agent's setup interview.
-  // Null until settings load.
+  // Null until settings arrive (from the dashboard bundle, or the fallback).
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!email) return;
-    api
-      .settings()
-      .then((s) => {
-        setMode(s.mode);
-        setOnboarded(s.onboarded);
-        if (!s.onboarded) {
-          setView("coach");
-          history.replaceState({ view: "coach", scroll: 0 } satisfies HistoryState, "", viewPath("coach"));
-        }
-      })
-      .catch(() => {});
-  }, [email]);
   // Optimistic: flip the UI now, adopt what the server stored, and fall back
   // to the previous mode if the save fails.
   const changeMode = useCallback(
@@ -192,6 +263,29 @@ export default function App() {
   const coach = useCoachHistory(email);
   const viewRef = useRef(view);
   viewRef.current = view;
+  const onboardingDismissedRef = useRef(false);
+  useEffect(() => {
+    onboardingDismissedRef.current = false;
+  }, [email]);
+
+  // Hydrate app mode + onboarding state from either the dashboard bundle or
+  // the legacy /api/settings fallback.
+  const applySettings = useCallback((s: Settings) => {
+    setMode(s.mode);
+    setOnboarded(s.onboarded);
+    if (!s.onboarded && !onboardingDismissedRef.current && viewRef.current !== "coach") {
+      setView("coach");
+      history.replaceState({ view: "coach", scroll: 0 } satisfies HistoryState, "", viewPath("coach"));
+    }
+  }, []);
+
+  // Conversation summaries load lazily only when the coach view opens or the
+  // nav drawer is opened — not on Today's initial paint.
+  const ensureCoachHistory = coach.ensureLoaded;
+  useEffect(() => {
+    if (!email) return;
+    if (view === "coach" || drawerOpen) ensureCoachHistory();
+  }, [email, view, drawerOpen, ensureCoachHistory]);
 
   // Conversation id the URL currently reflects. A ref (not state): `navigate`
   // and the popstate handler need the fresh value before React re-renders the
@@ -296,6 +390,7 @@ export default function App() {
   );
 
   const skipOnboarding = useCallback(() => {
+    onboardingDismissedRef.current = true;
     setOnboarded(true);
     navigate("today");
     api.updateSettings({ onboarded: true }).catch(() => {});
@@ -372,6 +467,22 @@ export default function App() {
   emailRef.current = email;
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const settingsFallbackRef = useRef<string | null>(null);
+
+  // Only used when the dashboard bundle predates `include=settings`; a bundle
+  // that carries settings hydrates mode/onboarded with no extra request.
+  const ensureSettingsFallback = useCallback(() => {
+    const forEmail = emailRef.current;
+    if (!forEmail || settingsFallbackRef.current === forEmail) return;
+    settingsFallbackRef.current = forEmail;
+    api
+      .settings()
+      .then((s) => applySettings(s))
+      .catch((e) => {
+        if (settingsFallbackRef.current === forEmail) settingsFallbackRef.current = null;
+        if (isUnauthorized(e)) return;
+      });
+  }, [applySettings]);
 
   const seedDashboardBundle = useCallback((d: string, b: DashboardBundle): DashboardData => {
     if (b.meals) seedCache(CACHE_KEYS.meals(d), b.meals);
@@ -393,9 +504,20 @@ export default function App() {
   const fetchDay = useCallback(
     async (d: string, signal?: AbortSignal): Promise<DashboardData> => {
       const b = await api.dashboardBundle(d, signal);
+      if (b.settings) applySettings(b.settings);
+      else ensureSettingsFallback();
+      if (b.user?.image !== undefined) {
+        setBundleAvatar(b.user.image ?? null);
+        if (b.user.email) {
+          const image = b.user.image ?? null;
+          setCachedUser((prev) =>
+            prev && prev.email === b.user?.email && prev.image !== image ? { ...prev, image } : prev,
+          );
+        }
+      }
       return seedDashboardBundle(d, b);
     },
-    [seedDashboardBundle],
+    [applySettings, ensureSettingsFallback, seedDashboardBundle],
   );
 
   const load = useCallback(
@@ -411,6 +533,7 @@ export default function App() {
       const age = getCacheAge(key);
       if (!opts?.force && age != null && age < JUST_SEEDED_MS) {
         setError(null);
+        ensureSettingsFallback();
         return;
       }
       setError(null);
@@ -422,6 +545,7 @@ export default function App() {
         })
         .catch((e) => {
           if (ac.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
+          if (isUnauthorized(e)) return;
           if (seq === loadSeqRef.current) setError(String(e));
         });
     },
@@ -512,13 +636,17 @@ export default function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [drawerOpen]);
 
-  // Initial session check: hold a blank frame rather than flashing the sign-in
-  // screen before we know whether there's a session.
-  if (isPending) return <div className="app" />;
-  // Signed out → the sign-in screen (Google + magic link).
-  if (!email) return <SignIn />;
+  // Auth was rejected (401) or the session resolved signed out.
+  if (authRevoked) return <SignIn />;
+  // Wait for the session only when we have no cached identity to paint with.
+  if (!email) {
+    if (isPending) return <div className="app" />;
+    return <SignIn />;
+  }
 
   const signOutAndReload = async () => {
+    clearLastUser();
+    setCachedUser(null);
     clearCache();
     await signOut();
     // Drop any signed-in view state and re-render the gate.

@@ -38,12 +38,34 @@ export default defineConfig({
     }),
   ],
   build: {
+    // Never emit modulepreload links for lazy view/chat chunks into the shell
+    // HTML. Today/SignIn must not fetch @assistant-ui (or Train/Coach/modals)
+    // until the user actually opens them.
+    modulePreload: {
+      resolveDependencies(_filename, deps, { hostType }) {
+        if (hostType !== "html") return deps;
+        return deps.filter(
+          (dep) =>
+            !/^(?:assistant-ui|Coach|Train|McpInstall|ApiKeys|LinkedNumbers|MealAnalyzer|check|copy)-/.test(dep.split("/").pop() ?? dep),
+        );
+      },
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {
+          // Keep React in its own chunk: an explicit manual chunk pulls its
+          // unassigned dependencies into itself, which previously dragged
+          // React into the lazy assistant-ui chunk and made the shell import
+          // it eagerly.
+          if (
+            id.includes("/node_modules/react/") ||
+            id.includes("/node_modules/react-dom/") ||
+            id.includes("/node_modules/scheduler/")
+          )
+            return "react";
           // Keep the chat runtime out of the shell chunk so Today/SignIn never
           // download @assistant-ui on first paint; it loads with Coach.
-          if (id.includes("node_modules/@assistant-ui/")) return "assistant-ui";
+          if (id.includes("/node_modules/@assistant-ui/")) return "assistant-ui";
         },
       },
     },

@@ -234,6 +234,7 @@ export function Today({
   onAuthError,
   refreshKey,
   onDashboard,
+  onBundleAccount,
   workoutOnly,
 }: {
   onAuthError: (e: Error) => void;
@@ -241,6 +242,8 @@ export function Today({
   refreshKey: number;
   /** Each fresh dashboard, so the shell can pick the add sheet's first tab. */
   onDashboard: (d: Dashboard) => void;
+  /** Account fields riding on the bundle, so the shell skips extra boot calls. */
+  onBundleAccount: (b: DashboardBundle) => void;
   /**
    * Workout-only mode: the day's workouts, reminders, and Apple Health, with
    * no calories, food, scale, weigh-ins, measurements, or goal phases.
@@ -271,6 +274,8 @@ export function Today({
   onAuthErrorRef.current = onAuthError;
   const onDashboardRef = useRef(onDashboard);
   onDashboardRef.current = onDashboard;
+  const onBundleAccountRef = useRef(onBundleAccount);
+  onBundleAccountRef.current = onBundleAccount;
   // Drops responses from a day the user already navigated away from.
   const seqRef = useRef(0);
   const lastLoadedAtRef = useRef(0);
@@ -283,6 +288,7 @@ export function Today({
     if (b.workouts !== undefined) setWorkouts(b.workouts);
     if (b.reminders !== undefined) setReminders(b.reminders);
     onDashboardRef.current(b);
+    onBundleAccountRef.current(b);
     setError(null);
   }, []);
   const applyBundleRef = useRef(applyBundle);
